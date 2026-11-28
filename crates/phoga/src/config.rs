@@ -14,6 +14,13 @@ pub struct Config {
     pub tone_style: ToneStyle,
     /// Refuse a diacritic that would make the word impossible in Vietnamese.
     pub spell_check: bool,
+    /// When a word ends up as something that is not a Vietnamese syllable, put back what
+    /// was typed: `windows` stays `windows`.
+    pub auto_restore: bool,
+    /// `Esc` undoes the composition of the word just typed, giving back the raw keys:
+    /// `tét` becomes `test`. It also works straight after the space that ended the word.
+    /// The key is only swallowed when there is something to undo.
+    pub esc_restores: bool,
     /// Key combination that turns Vietnamese on and off, e.g. `ctrl+shift`,
     /// `super+space`. A combination of modifiers alone fires on release, and only if no
     /// other key was pressed while they were held.
@@ -50,6 +57,8 @@ impl Default for Config {
             method: Method::Telex,
             tone_style: ToneStyle::Traditional,
             spell_check: false,
+            auto_restore: true,
+            esc_restores: true,
             toggle: "ctrl+shift".to_string(),
             enabled_at_start: true,
             remap_settle_ms: 10,
@@ -101,6 +110,7 @@ impl Config {
             method: self.method,
             tone_style: self.tone_style,
             spell_check: self.spell_check,
+            auto_restore: self.auto_restore,
         }
     }
 }

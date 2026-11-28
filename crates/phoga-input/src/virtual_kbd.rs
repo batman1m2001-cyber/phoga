@@ -13,8 +13,14 @@ use crate::keyboard::Keystroke;
 /// Linux keycodes run to 255, and `KEY_RESERVED` (0) is not usable.
 const MAX_KEY: u16 = 248;
 
+/// Taps to send back to back before pausing. See [`VirtualKeyboard::tap`].
+const BURST: u32 = 8;
+const BREATHER: std::time::Duration = std::time::Duration::from_millis(2);
+
 pub struct VirtualKeyboard {
     dev: VirtualDevice,
+    /// Taps sent since the last pause.
+    burst: u32,
 }
 
 impl VirtualKeyboard {
@@ -38,7 +44,7 @@ impl VirtualKeyboard {
             .context("declaring keys on the virtual keyboard")?
             .build()
             .context("creating the virtual keyboard")?;
-        Ok(VirtualKeyboard { dev })
+        Ok(VirtualKeyboard { dev, burst: 0 })
     }
 
     /// Send a raw key event. `value` is 1 for press, 0 for release, 2 for auto-repeat.
@@ -50,9 +56,22 @@ impl VirtualKeyboard {
     }
 
     /// Press and release one key.
+    ///
+    /// Paced. The kernel keeps only about 64 events per reader of an input device, and
+    /// one tap is four of them, so sixteen taps written in a single burst overflow the
+    /// display server's queue and the kernel throws events away. A long edit — putting
+    /// back a mangled word is easily a dozen backspaces and a dozen letters — would lose
+    /// characters. A two millisecond pause every eight taps lets the reader catch up and
+    /// is far below what anyone can perceive.
     pub fn tap(&mut self, code: KeyCode) -> Result<()> {
         self.raw(code, 1)?;
-        self.raw(code, 0)
+        self.raw(code, 0)?;
+        self.burst += 1;
+        if self.burst >= BURST {
+            self.burst = 0;
+            std::thread::sleep(BREATHER);
+        }
+        Ok(())
     }
 
     /// Press and release one key, holding shift if the keystroke needs it.

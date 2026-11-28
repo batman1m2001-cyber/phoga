@@ -80,7 +80,7 @@ pub enum ToneStyle {
 }
 
 /// Engine configuration.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct Config {
@@ -95,6 +95,34 @@ pub struct Config {
     /// on trades predictability for a little less friction; the toggle hotkey is the
     /// reliable way to type English.
     pub spell_check: bool,
+    /// When a word ends and what was composed is not a well-formed Vietnamese syllable,
+    /// put back exactly what was typed. `windows` comes out as `windows`, not `ưindớ`.
+    ///
+    /// On by default. It only ever fires on words the engine changed, and never on a word
+    /// with no vowel, so abbreviations like `đc` and `đt` are left alone.
+    pub auto_restore: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            method: Method::default(),
+            tone_style: ToneStyle::default(),
+            spell_check: false,
+            auto_restore: true,
+        }
+    }
+}
+
+/// What happened when a word ended. See [`Engine::end_word`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WordEnd {
+    /// The edit that puts the raw keystrokes back, when the word was judged not to be
+    /// Vietnamese. Apply it before typing whatever ended the word.
+    pub fix: Option<Transform>,
+    /// `(composed, raw)` for a word the engine changed and kept. The caller can hold on
+    /// to it to offer an undo after the fact.
+    pub kept: Option<(String, String)>,
 }
 
 /// The edit that turns the text currently on screen into the text that should be there.
@@ -128,6 +156,8 @@ pub struct Engine {
     tone: Tone,
     /// What the engine last told the daemon to put on screen. The diff baseline.
     shown: String,
+    /// The keystrokes of this word exactly as typed, for putting them back.
+    raw: String,
     enabled: bool,
 }
 
@@ -138,6 +168,7 @@ impl Engine {
             letters: Vec::with_capacity(16),
             tone: Tone::None,
             shown: String::new(),
+            raw: String::new(),
             enabled: true,
         }
     }
@@ -175,6 +206,60 @@ impl Engine {
         self.letters.clear();
         self.tone = Tone::None;
         self.shown.clear();
+        self.raw.clear();
+    }
+
+    /// Has the engine turned this word into something other than what was typed?
+    pub fn changed(&self) -> bool {
+        self.raw != self.shown
+    }
+
+    /// The edit from what is on screen to the raw keystrokes.
+    fn undo_edit(&self) -> Transform {
+        let common = self
+            .shown
+            .chars()
+            .zip(self.raw.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        Transform {
+            backspaces: self.shown.chars().count() - common,
+            insert: self.raw.chars().skip(common).collect(),
+        }
+    }
+
+    /// Put back exactly what was typed and end the word. The undo key.
+    ///
+    /// Returns `None` when there is nothing to undo, so the caller can let the key do
+    /// whatever it normally does.
+    pub fn restore(&mut self) -> Option<Transform> {
+        if !self.changed() {
+            return None;
+        }
+        let edit = self.undo_edit();
+        self.reset();
+        Some(edit)
+    }
+
+    /// End the word because a space, punctuation mark or the like is about to be typed.
+    ///
+    /// If the engine changed the word and the result is not a well-formed Vietnamese
+    /// syllable, the user was almost certainly typing something else — English, a
+    /// command, a name — and [`WordEnd::fix`] carries the edit that puts their keystrokes
+    /// back. Words with no vowel are never touched: `đc`, `đt` and friends are things
+    /// people type on purpose.
+    pub fn end_word(&mut self) -> WordEnd {
+        let mut out = WordEnd::default();
+        if self.changed() {
+            let has_vowel = self.letters.iter().any(|l| l.is_vowel());
+            if self.cfg.auto_restore && has_vowel && !syllable::is_word(&self.letters, self.tone) {
+                out.fix = Some(self.undo_edit());
+            } else {
+                out.kept = Some((self.shown.clone(), self.raw.clone()));
+            }
+        }
+        self.reset();
+        out
     }
 
     /// Does this key take part in composing a word under the current method?
@@ -190,6 +275,7 @@ impl Engine {
         if !self.enabled {
             return Transform::literal(c);
         }
+        self.raw.push(c);
         let snapshot = (self.letters.clone(), self.tone);
         let consumed = match self.cfg.method.action(c) {
             Some(action) => self.act(action, c),
@@ -229,11 +315,38 @@ impl Engine {
         if carries_tone == Some(removed) || self.letters.is_empty() {
             self.tone = Tone::None;
         }
-        Some(self.flush())
+        let edit = self.flush();
+        // After an edit by hand the original keystrokes no longer describe the word, so
+        // what is on screen becomes the new baseline and there is nothing to put back.
+        self.raw = self.shown.clone();
+        Some(edit)
+    }
+
+    /// Keep `uơ` and `ươ` apart, which depends on what follows.
+    ///
+    /// Vietnamese has no open `ươ`: with nothing after it the pair is written `uơ`
+    /// (`thuở`, `huơ`), and with a final consonant or glide it is `ươ` (`nước`, `người`,
+    /// `rượu`). The typist presses the same keys either way, so the `u` gains or loses
+    /// its horn as the word grows.
+    fn settle_uo(&mut self) {
+        let Some(sp) = syllable::split(&self.letters) else {
+            return;
+        };
+        let n = sp.nucleus;
+        for i in n.start..n.end.saturating_sub(1) {
+            let is_pair = self.letters[i].base.eq_ignore_ascii_case(&'u')
+                && self.letters[i + 1].base.eq_ignore_ascii_case(&'o')
+                && self.letters[i + 1].vmod == VMod::Horn;
+            if is_pair {
+                let open = i + 2 == self.letters.len();
+                self.letters[i].vmod = if open { VMod::None } else { VMod::Horn };
+            }
+        }
     }
 
     /// Re-render and diff against what is on screen.
     fn flush(&mut self) -> Transform {
+        self.settle_uo();
         let next = syllable::render(&self.letters, self.tone, self.cfg.tone_style);
         let common = self
             .shown
@@ -366,7 +479,8 @@ impl Engine {
             })
             .map(|i| (i, i + 1))?;
 
-        if self.letters[a].vmod == VMod::Horn && self.letters[b].vmod == VMod::Horn {
+        // The `o` alone tells whether the horn is on: the `u` follows it, see `settle_uo`.
+        if self.letters[b].vmod == VMod::Horn {
             self.letters[a].vmod = VMod::None;
             self.letters[b].vmod = VMod::None;
             return Some(false);

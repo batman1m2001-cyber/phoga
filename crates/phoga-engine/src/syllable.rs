@@ -213,3 +213,66 @@ pub fn is_possible(letters: &[Letter], tone: Tone, style: ToneStyle) -> bool {
     // A tone must have somewhere to sit.
     tone == Tone::None || tone_index(letters, style).is_some()
 }
+
+/// Every rime of written Vietnamese: the vowel nucleus together with its final consonant.
+///
+/// [`is_possible`] checks the nucleus and the coda separately, which is the right amount
+/// of leniency while a word is still being typed. This table is for the opposite job,
+/// judging a *finished* word, where the pairing matters: `oe` is a nucleus and `m` is a
+/// coda, but `oem` is not a Vietnamese rime.
+///
+/// It errs on the side of inclusion — loan rimes like `oong`, `ooc` and `eng` are here,
+/// and so is `êng`, which only occurs after `gi` (`giêng`). A real word that is missing
+/// would be "restored" into raw keystrokes when the user hits space, which is far worse
+/// than letting an English word through.
+#[rustfmt::skip]
+const RIMES: &[&str] = &[
+    "a", "ac", "ach", "ai", "am", "an", "ang", "anh", "ao", "ap", "at", "au", "ay",
+    "ăc", "ăm", "ăn", "ăng", "ăp", "ăt",
+    "âc", "âm", "ân", "âng", "âp", "ât", "âu", "ây",
+    "e", "ec", "em", "en", "eng", "eo", "ep", "et",
+    "ê", "êc", "êch", "êm", "ên", "êng", "ênh", "êp", "êt", "êu",
+    "i", "ia", "ich", "iêc", "iêm", "iên", "iêng", "iêp", "iêt", "iêu", "im", "in",
+    "inh", "ip", "it", "iu",
+    "o", "oa", "oac", "oach", "oai", "oam", "oan", "oang", "oanh", "oao", "oap", "oat",
+    "oay", "oăc", "oăm", "oăn", "oăng", "oăt", "oc", "oe", "oen", "oeo", "oet", "oi",
+    "om", "on", "ong", "ooc", "oong", "op", "ot",
+    "ô", "ôc", "ôi", "ôm", "ôn", "ông", "ôp", "ôt",
+    "ơ", "ơi", "ơm", "ơn", "ơp", "ơt",
+    "u", "ua", "uân", "uâng", "uât", "uây", "uc", "uê", "uêch", "uênh", "ui", "um",
+    "un", "ung", "uôc", "uôi", "uôm", "uôn", "uông", "uôt", "uơ", "up", "ut", "uy",
+    "uya", "uych", "uyên", "uyêt", "uynh", "uyp", "uyt", "uyu",
+    "ư", "ưa", "ưc", "ưi", "ưm", "ưn", "ưng", "ươc", "ươi", "ươm", "ươn", "ương",
+    "ươp", "ươt", "ươu", "ưt", "ưu",
+    "y", "yêm", "yên", "yêng", "yêt", "yêu", "ynh", "yt",
+];
+
+/// Is this finished word a well-formed Vietnamese syllable?
+///
+/// Stricter than [`is_possible`]: the onset must be a real onset and the nucleus and coda
+/// must form a real rime together. Used when a word ends, to decide whether what the
+/// engine composed is Vietnamese or an English word it mangled.
+///
+/// Still a shape check and not a dictionary. `dơn` passes, because `d` and `ơn` are both
+/// fine even though no such word exists; so do `í`, `á` and `tét`, which are real
+/// syllables that happen to be what `is`, `as` and `test` turn into.
+pub fn is_word(letters: &[Letter], tone: Tone) -> bool {
+    let Some(sp) = split(letters) else {
+        return false;
+    };
+    let bare: Vec<char> = letters.iter().map(|l| l.bare_lower()).collect();
+    let onset: String = bare[..sp.nucleus.start].iter().collect();
+    let mut rime: String = bare[sp.nucleus.start..].iter().collect();
+    // `k` is written for final `c` in names from the Central Highlands: Đắk Lắk.
+    if rime.ends_with('k') {
+        rime.pop();
+        rime.push('c');
+    }
+    if !ONSETS.contains(&onset.as_str()) || !RIMES.contains(&rime.as_str()) {
+        return false;
+    }
+    // A stop coda takes only the rising or the heavy tone. No tone at all is let through:
+    // that is a Vietnamese word with its mark still missing, not an English one.
+    let stop = ["c", "ch", "p", "t"].iter().any(|c| rime.ends_with(c));
+    !(stop && matches!(tone, Tone::Grave | Tone::Hook | Tone::Tilde))
+}

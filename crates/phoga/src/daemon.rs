@@ -227,6 +227,10 @@ pub struct Daemon {
     held: BTreeSet<KeyCode>,
     /// Key presses phoga swallowed, whose releases must be swallowed too.
     consumed: BTreeSet<KeyCode>,
+    /// The word just finished, if phoga changed it: `(composed, raw, the character that
+    /// ended it)`. Lives for exactly one keystroke, so `Esc` right after the space can
+    /// still give the raw keys back.
+    undo: Option<(String, String, char)>,
     toggle: Watcher,
     /// The panel indicator, absent until it has registered — and for good if no
     /// status-notifier host is running.
@@ -250,6 +254,7 @@ impl Daemon {
             mods: Mods::default(),
             held: BTreeSet::new(),
             consumed: BTreeSet::new(),
+            undo: None,
             toggle: Watcher::new(hotkey),
             tray: Arc::new(Mutex::new(None)),
         };
@@ -469,6 +474,10 @@ impl Daemon {
             return self.vkbd.raw(code, value);
         }
 
+        // The undo offer is good for one keystroke only: any other key means the user has
+        // moved on, and the text before the cursor is no longer what we remember.
+        let undo = self.undo.take();
+
         // Auto-repeat. Holding a key means the user wants that literal key over and over,
         // not a diacritic: held `a` is `aaaa`, not `â`. Dropping the buffer also makes a
         // held backspace delete Vietnamese characters one at a time, which is right,
@@ -493,8 +502,33 @@ impl Daemon {
             };
         }
 
+        if code == KeyCode::KEY_ESC && self.cfg.esc_restores {
+            // Undo: give back exactly what was typed. Mid-word that is the engine's own
+            // buffer; straight after a word break it is the word we just let go of.
+            let edit = self.engine.restore().or_else(|| {
+                undo.map(|(composed, raw, ended_by)| Transform {
+                    backspaces: composed.chars().count() + 1,
+                    insert: format!("{raw}{ended_by}"),
+                })
+            });
+            if let Some(t) = edit {
+                self.consumed.insert(code);
+                return self.apply(&t);
+            }
+            // Nothing to undo: Esc is just Esc.
+        }
+
         if keyboard::breaks_word(code) {
-            self.engine.reset();
+            // Space, Enter and Tab finish a word in place, so a mangled English word can
+            // still be put right before they land. The rest move the cursor away, and
+            // editing behind it would be editing blind.
+            match code {
+                KeyCode::KEY_SPACE => self.end_word(Some(' '))?,
+                KeyCode::KEY_ENTER | KeyCode::KEY_KPENTER | KeyCode::KEY_TAB => {
+                    self.end_word(None)?
+                }
+                _ => self.engine.reset(),
+            }
             return self.vkbd.raw(code, value);
         }
 
@@ -505,13 +539,31 @@ impl Daemon {
 
         if !self.engine.composes(ch) {
             // Punctuation, or a digit under Telex: a word break that still has to be typed.
-            self.engine.reset();
+            self.end_word(Some(ch))?;
             return self.vkbd.raw(code, value);
         }
 
         let t = self.engine.key(ch);
         self.consumed.insert(code);
         self.apply(&t)
+    }
+
+    /// Finish the word in progress because `ended_by` is about to be typed after it.
+    ///
+    /// If the engine judges the word not to be Vietnamese, the raw keystrokes are put
+    /// back first. Otherwise, if the word was changed, it is remembered for one keystroke
+    /// so `Esc` can still undo it — but only when we know which character follows it,
+    /// since undoing means retyping that character too.
+    fn end_word(&mut self, ended_by: Option<char>) -> Result<()> {
+        let end = self.engine.end_word();
+        if let Some(fix) = end.fix {
+            self.apply(&fix)?;
+        }
+        self.undo = match (end.kept, ended_by) {
+            (Some((composed, raw)), Some(ch)) => Some((composed, raw, ch)),
+            _ => None,
+        };
+        Ok(())
     }
 
     /// The character this keycode produces right now, Caps Lock included.

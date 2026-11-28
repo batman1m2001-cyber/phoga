@@ -101,7 +101,12 @@ fn everyday_words() {
 #[test]
 fn uo_takes_the_horn_on_both_vowels() {
     // `w` after `uo` must modify both, or `nước` comes out as `nuớc`.
-    assert_eq!(telex("uow"), "ươ");
+    // ...and the `u` gets its horn only once something follows: there is no open `ươ`.
+    assert_eq!(telex("uow"), "uơ");
+    assert_eq!(telex("uown"), "ươn");
+    assert_eq!(telex("huow"), "huơ");
+    assert_eq!(telex("thuowr"), "thuở");
+    assert_eq!(telex("uoww"), "uow");
     assert_eq!(telex("nuowcs"), "nước");
     assert_eq!(telex("ruowuj"), "rượu");
     assert_eq!(telex("thuowngf"), "thường");
@@ -330,4 +335,144 @@ fn spell_check_refuses_impossible_diacritics() {
             "spell check changed {keys}"
         );
     }
+}
+
+fn end(keys: &str) -> String {
+    // What ends up on screen after typing `keys` and then a word break.
+    let mut e = Engine::new(Config::default());
+    let mut screen = String::new();
+    for c in keys.chars() {
+        let t = e.key(c);
+        for _ in 0..t.backspaces {
+            screen.pop();
+        }
+        screen.push_str(&t.insert);
+    }
+    if let Some(t) = e.end_word().fix {
+        for _ in 0..t.backspaces {
+            screen.pop();
+        }
+        screen.push_str(&t.insert);
+    }
+    screen
+}
+
+#[test]
+fn english_words_that_cannot_be_vietnamese_come_back_at_the_word_break() {
+    for w in [
+        "windows", "class", "your", "for", "user", "error", "street", "browser", "server",
+        "address", "process", "access", "password", "first", "after", "west",
+    ] {
+        assert_eq!(end(w), w, "{w} should be restored to what was typed");
+    }
+}
+
+#[test]
+fn real_vietnamese_is_never_restored() {
+    for (keys, want) in [
+        ("tieengs", "tiếng"),
+        ("Vieejt", "Việt"),
+        ("nguoiwf", "người"),
+        ("quoocs", "quốc"),
+        ("gieengs", "giếng"),
+        ("gieeng", "giêng"),
+        ("gif", "gì"),
+        ("giuwax", "giữa"),
+        ("nuowcs", "nước"),
+        ("ruowuj", "rượu"),
+        ("khuyur", "khuỷu"),
+        ("quyeenr", "quyển"),
+        ("quyts", "quýt"),
+        ("quynhf", "quỳnh"),
+        ("thuowr", "thuở"),
+        ("xooong", "xoong"),
+        ("ddawsk", "đắk"),
+        ("lawsk", "lắk"),
+        ("yeeu", "yêu"),
+        ("uwowng", "ương"),
+        ("khoer", "khỏe"),
+        ("hoaf", "hòa"),
+        ("nghieeng", "nghiêng"),
+        ("ddi", "đi"),
+        ("tooi", "tôi"),
+        ("ow", "ơ"),
+        ("uw", "ư"),
+        ("ddoocj", "độc"),
+        ("muoons", "muốn"),
+        ("khuaays", "khuấy"),
+        ("huynhf", "huỳnh"),
+        ("thichs", "thích"),
+        ("eechs", "ếch"),
+    ] {
+        assert_eq!(end(keys), want, "{keys} is Vietnamese and must be kept");
+    }
+}
+
+#[test]
+fn abbreviations_without_a_vowel_are_left_alone() {
+    // People type these on purpose all day long.
+    for (keys, want) in [("ddc", "đc"), ("ddt", "đt"), ("ddh", "đh"), ("kdd", "kđ")] {
+        assert_eq!(end(keys), want);
+    }
+}
+
+#[test]
+fn well_formed_lookalikes_are_kept_which_is_what_the_undo_key_is_for() {
+    // Shape checking cannot tell these from Vietnamese, because they are Vietnamese.
+    assert_eq!(end("test"), "tét");
+    assert_eq!(end("was"), "ứa");
+    assert_eq!(end("is"), "í");
+    assert_eq!(end("down"), "dơn");
+}
+
+#[test]
+fn the_undo_key_puts_back_exactly_what_was_typed() {
+    let mut e = Engine::new(Config::default());
+    for c in "test".chars() {
+        e.key(c);
+    }
+    assert_eq!(e.text(), "tét");
+    let t = e.restore().expect("the word was changed");
+    assert_eq!((t.backspaces, t.insert.as_str()), (2, "est"));
+    assert_eq!(e.text(), "", "restoring ends the word");
+
+    // Nothing to undo on a word the engine did not touch.
+    for c in "xin".chars() {
+        e.key(c);
+    }
+    assert!(e.restore().is_none());
+}
+
+#[test]
+fn a_kept_word_reports_both_forms_for_a_later_undo() {
+    let mut e = Engine::new(Config::default());
+    for c in "is".chars() {
+        e.key(c);
+    }
+    let end = e.end_word();
+    assert!(end.fix.is_none());
+    assert_eq!(end.kept, Some(("í".to_string(), "is".to_string())));
+}
+
+#[test]
+fn auto_restore_can_be_switched_off() {
+    let mut e = Engine::new(Config {
+        auto_restore: false,
+        ..Config::default()
+    });
+    for c in "windows".chars() {
+        e.key(c);
+    }
+    assert!(e.end_word().fix.is_none());
+}
+
+#[test]
+fn backspacing_makes_the_screen_the_new_baseline() {
+    let mut e = Engine::new(Config::default());
+    for c in "windows".chars() {
+        e.key(c);
+    }
+    e.backspace();
+    // The user edited by hand; phoga must not second-guess the result.
+    assert!(e.end_word().fix.is_none());
 }

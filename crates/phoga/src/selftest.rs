@@ -36,9 +36,9 @@
 use anyhow::{bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, EventType, InputEvent, KeyCode};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::ConnectionExt;
 use x11rb::rust_connection::RustConnection;
@@ -66,14 +66,13 @@ pub fn run(cfg: &Config) -> Result<()> {
     let node = wait_for_node(FAKE_NAME, Duration::from_secs(3))?;
 
     let mut daemon = Daemon::start()?;
-    let mut sink =
+    let sink =
         Sink::open(Duration::from_secs(5)).context("intercepting the daemon's virtual keyboard")?;
-    let keymap = Keymap::connect()?;
 
     // Nothing may be typed until the daemon holds the fake keyboard, or the keystrokes
     // reach the X server and land in whatever window has focus.
     wait_until_grabbed(daemon.id(), &node, Duration::from_secs(5))?;
-    let taps = warm_up(&mut fake, &mut sink, &keymap)?;
+    let taps = warm_up(&mut fake, &sink)?;
     println!(
         "  daemon pid {}, keyboard grabbed, output intercepted, pipe live after {taps} tap(s)\n",
         daemon.id()
@@ -94,13 +93,29 @@ pub fn run(cfg: &Config) -> Result<()> {
 
     let mut failures = 0;
     for (keys, want) in cases {
-        let got = run_case(&mut fake, &mut sink, &keymap, keys, 0)?;
+        let got = run_case(&mut fake, &sink, keys, &[])?;
         failures += report(keys, &got, want);
     }
 
     // Backspace has its own path through the engine.
-    let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 1)?;
+    let got = run_case(&mut fake, &sink, "tieengs", &[KeyCode::KEY_BACKSPACE])?;
     failures += report("+backspace", &got, "tiến");
+
+    if cfg.method == phoga_engine::Method::Telex {
+        // An English word that cannot be Vietnamese comes back when the word ends.
+        let got = run_case(&mut fake, &sink, "windows", &[KeyCode::KEY_SPACE])?;
+        failures += report("windows␣", &got, "windows ");
+        // One that looks Vietnamese needs the undo key: mid-word...
+        let got = run_case(&mut fake, &sink, "test", &[KeyCode::KEY_ESC])?;
+        failures += report("test+Esc", &got, "test");
+        // ...or just after the space.
+        let tail = [KeyCode::KEY_SPACE, KeyCode::KEY_ESC];
+        let got = run_case(&mut fake, &sink, "is", &tail)?;
+        failures += report("is␣+Esc", &got, "is ");
+        // And real Vietnamese is left exactly as composed.
+        let got = run_case(&mut fake, &sink, "thuowr", &[KeyCode::KEY_SPACE])?;
+        failures += report("thuowr␣", &got, "thuở ");
+    }
 
     // Unplug the keyboard and plug it back in.
     //
@@ -120,8 +135,8 @@ pub fn run(cfg: &Config) -> Result<()> {
     let regrabbed = wait_until_grabbed(daemon.id(), &node, Duration::from_secs(5));
     match regrabbed {
         Ok(()) => {
-            warm_up(&mut fake, &mut sink, &keymap)?;
-            let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 0)?;
+            warm_up(&mut fake, &sink)?;
+            let got = run_case(&mut fake, &sink, "tieengs", &[])?;
             failures += report("replugged", &got, "tiếng");
         }
         Err(e) => {
@@ -158,7 +173,7 @@ fn report(label: &str, got: &str, want: &str) -> usize {
 /// Holding the device open is not quite the same as being ready to read it. Rather than
 /// guess at a delay, send a key that changes nothing — space only resets the word
 /// buffer — until it is seen coming out the other end, and report how many it took.
-fn warm_up(fake: &mut FakeKeyboard, sink: &mut Sink, keymap: &Keymap) -> Result<usize> {
+fn warm_up(fake: &mut FakeKeyboard, sink: &Sink) -> Result<usize> {
     for attempt in 1..=20 {
         sink.reset();
         fake.tap(phoga_input::Keystroke {
@@ -166,47 +181,32 @@ fn warm_up(fake: &mut FakeKeyboard, sink: &mut Sink, keymap: &Keymap) -> Result<
             shift: false,
         })?;
         std::thread::sleep(Duration::from_millis(60));
-        sink.drain(keymap)?;
-        if sink.presses > 0 {
+        if sink.presses() > 0 {
             return Ok(attempt);
         }
     }
     bail!("no key made it through the daemon in 20 attempts")
 }
 
-/// Type `keys`, then `backspaces` backspaces, and return the text the daemon produced.
-fn run_case(
-    fake: &mut FakeKeyboard,
-    sink: &mut Sink,
-    keymap: &Keymap,
-    keys: &str,
-    backspaces: usize,
-) -> Result<String> {
+/// Type `keys`, then the `tail` keys, and return the text the daemon produced.
+fn run_case(fake: &mut FakeKeyboard, sink: &Sink, keys: &str, tail: &[KeyCode]) -> Result<String> {
     sink.reset();
     for c in keys.chars() {
         let k = phoga_input::keyboard::from_char(c)
             .with_context(|| format!("{c:?} is not on a US layout"))?;
         fake.tap(k)?;
-        // Read as we go. The keycode pool rebinds keycodes as it needs them, so a keycode
-        // resolved long after it was sent can resolve to the wrong character — the test
-        // has to ask the X server while the answer is still current.
-        sink.drain(keymap)?;
     }
-    for _ in 0..backspaces {
+    for code in tail {
         fake.tap(phoga_input::Keystroke {
-            code: KeyCode::KEY_BACKSPACE,
+            code: *code,
             shift: false,
         })?;
-        sink.drain(keymap)?;
     }
 
-    // Let the last edit land: a pool miss costs an X round trip plus the settle time.
-    let deadline = Instant::now() + Duration::from_millis(350);
-    while Instant::now() < deadline {
-        sink.drain(keymap)?;
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let text = sink.screen().to_string();
+    // Let the last edit land: a pool miss costs an X round trip plus the settle time, and
+    // a long edit is paced.
+    std::thread::sleep(Duration::from_millis(350));
+    let text = sink.text();
 
     // Clear the daemon's word buffer so cases cannot bleed into each other.
     fake.tap(phoga_input::Keystroke {
@@ -214,7 +214,6 @@ fn run_case(
         shift: false,
     })?;
     std::thread::sleep(Duration::from_millis(60));
-    sink.drain(keymap)?;
     Ok(text)
 }
 
@@ -261,20 +260,31 @@ impl FakeKeyboard {
     }
 }
 
-/// The daemon's virtual keyboard, grabbed so its output goes nowhere else.
-struct Sink {
-    device: Device,
-    screen: String,
+/// What the daemon has typed, as a text field would show it.
+#[derive(Default)]
+struct Screen {
+    text: String,
     shift: bool,
     /// Key presses seen since the last reset, of any kind.
     presses: usize,
+}
+
+/// The daemon's virtual keyboard, grabbed so its output goes nowhere else.
+///
+/// Read by a dedicated thread that blocks on the device. The kernel keeps only about 64
+/// events per reader, so a reader that polls every few milliseconds loses events during a
+/// long edit and reports failures the daemon did not commit. Reading as events arrive
+/// also means each keycode is resolved against the X keymap while the answer is current,
+/// which matters because the pool rebinds keycodes as it goes.
+struct Sink {
+    screen: Arc<Mutex<Screen>>,
 }
 
 impl Sink {
     /// Wait for the daemon's virtual keyboard to appear, then take it.
     fn open(timeout: Duration) -> Result<Self> {
         let deadline = Instant::now() + timeout;
-        loop {
+        let mut device = loop {
             if let Some(path) = find_device(SINK_NAME) {
                 let mut device =
                     Device::open(&path).with_context(|| format!("opening {}", path.display()))?;
@@ -283,61 +293,82 @@ impl Sink {
                 device
                     .grab()
                     .with_context(|| format!("grabbing {}", path.display()))?;
-                device
-                    .set_nonblocking(true)
-                    .context("setting the sink non-blocking")?;
-                return Ok(Sink {
-                    device,
-                    screen: String::new(),
-                    shift: false,
-                    presses: 0,
-                });
+                break device;
             }
             if Instant::now() > deadline {
                 bail!("the daemon never created its virtual keyboard");
             }
             std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn reset(&mut self) {
-        self.screen.clear();
-        self.shift = false;
-        self.presses = 0;
-    }
-
-    fn screen(&self) -> &str {
-        &self.screen
-    }
-
-    /// Fold everything that has arrived into the simulated screen.
-    fn drain(&mut self, keymap: &Keymap) -> Result<()> {
-        let events: Vec<_> = match self.device.fetch_events() {
-            Ok(events) => events.collect(),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
-            Err(e) => return Err(e).context("reading the daemon's output"),
         };
-        for ev in events {
-            let EventSummary::Key(_, code, value) = ev.destructure() else {
-                continue;
+
+        let keymap = Keymap::connect()?;
+        let screen = Arc::new(Mutex::new(Screen::default()));
+        let shared = Arc::clone(&screen);
+        let trace = std::env::var_os("PHOGA_TRACE").is_some();
+        // Two stages. The first does nothing but empty the kernel's queue, because that
+        // queue is short and anything slower than a bare read loses events. The second
+        // asks the X server what each keycode means, which is a round trip per key.
+        let (tx, rx) = std::sync::mpsc::channel::<(KeyCode, i32)>();
+        std::thread::spawn(move || loop {
+            // Ends when the daemon exits and its device disappears.
+            let Ok(events) = device.fetch_events() else {
+                return;
             };
-            if value == 1 {
-                self.presses += 1;
-            }
-            match code {
-                KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT => self.shift = value != 0,
-                KeyCode::KEY_BACKSPACE if value == 1 => {
-                    self.screen.pop();
-                }
-                _ if value == 1 => {
-                    if let Some(c) = keymap.char_for(code, self.shift) {
-                        self.screen.push(c);
+            for ev in events {
+                if let EventSummary::Key(_, code, value) = ev.destructure() {
+                    if tx.send((code, value)).is_err() {
+                        return;
                     }
                 }
-                _ => {}
             }
-        }
-        Ok(())
+        });
+        std::thread::spawn(move || {
+            for (code, value) in rx {
+                // Resolve before taking the lock, so readers of the screen never wait on X.
+                let shift = shared.lock().unwrap().shift;
+                let is_char_key = value == 1
+                    && !matches!(
+                        code,
+                        KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT | KeyCode::KEY_BACKSPACE
+                    );
+                let c = if is_char_key {
+                    keymap.char_for(code, shift)
+                } else {
+                    None
+                };
+                if trace && value == 1 {
+                    eprintln!("    out: {code:?} -> {c:?}");
+                }
+                let mut scr = shared.lock().unwrap();
+                if value == 1 {
+                    scr.presses += 1;
+                }
+                match code {
+                    KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT => scr.shift = value != 0,
+                    KeyCode::KEY_BACKSPACE if value == 1 => {
+                        scr.text.pop();
+                    }
+                    _ => {
+                        if let Some(c) = c {
+                            scr.text.push(c);
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Sink { screen })
+    }
+
+    fn reset(&self) {
+        *self.screen.lock().unwrap() = Screen::default();
+    }
+
+    fn text(&self) -> String {
+        self.screen.lock().unwrap().text.clone()
+    }
+
+    fn presses(&self) -> usize {
+        self.screen.lock().unwrap().presses
     }
 }
 
