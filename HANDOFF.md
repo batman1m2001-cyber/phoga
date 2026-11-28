@@ -1,4 +1,35 @@
-# Handoff — open bug: phoga stalls GNOME Shell input
+# Handoff — the input stall: root cause found and fixed
+
+> **Resolved in code, 2026-11-29.** The section "Leading hypothesis" below was wrong; it
+> is kept because the evidence in it is real. Read this box first.
+>
+> **Root cause.** `Pool::reapply()` never discarded the `MappingNotify` events its own 18
+> writes produced. The patch that was supposed to add that (`swallow_own_notifications`)
+> was applied by string replacement, `cargo fmt` had re-wrapped the target line, the
+> replacement silently matched nothing, and nobody checked. So: reapply → 18 of our own
+> notifications left in the queue → next key or click → `mapping_changed()` sees them →
+> reapply. One full 18-keycode rewrite **per keystroke and per mouse click**, forever.
+> Every rewrite makes every X client reload its keymap; GNOME Shell could not keep up and
+> input died. Mutter was never involved.
+>
+> **Fix.** The notification-driven design is gone, not patched. `Pool` no longer has
+> `reapply`, `mapping_changed` or any event handling. It checks a binding with one
+> read-only round trip at the moment of use and writes only if that keycode is wrong.
+> There is no code path from "an event arrived" to "write the keymap".
+>
+> **Measured** with `phoga pool-check` (talks to X only, no input devices):
+> 650 uses of bound characters → **0** `MappingNotify`. Seeding costs 18 once; each new
+> character costs exactly 1.
+>
+> **Not yet re-verified on the live session:** `phoga selftest` and the service have not
+> been run since the fix. The service is still stopped and disabled. Ask the user first.
+>
+> **Lesson for patching this repo:** never apply an edit by string replacement without
+> asserting the match count. Two bugs in this project's history come from exactly that.
+
+---
+
+*Original handoff follows.*
 
 Status at 2026-11-28 ~23:50 +0700. Written for whoever picks this up next.
 

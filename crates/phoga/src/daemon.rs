@@ -240,9 +240,8 @@ impl Daemon {
         log::info!("X11 keycode pool: {} slots", pool.capacity());
 
         let vkbd = VirtualKeyboard::new(&cfg.virtual_name)?;
-        // The pool reads the keyboard mapping, and creating the virtual keyboard makes
-        // the X server rebuild it. Doing it in this order and then reapplying means the
-        // bindings survive our own device showing up.
+        // Order matters: a keymap change reaches only the keyboard devices that exist
+        // when it is made, so the bindings are written after our own device is created.
         let mut daemon = Daemon {
             cfg: cfg.clone(),
             engine: Engine::new(cfg.engine()),
@@ -254,7 +253,7 @@ impl Daemon {
             toggle: Watcher::new(hotkey),
             tray: Arc::new(Mutex::new(None)),
         };
-        daemon.pool.reapply()?;
+        daemon.pool.establish()?;
         daemon.engine.set_enabled(cfg.enabled_at_start);
         Ok(daemon)
     }
@@ -426,14 +425,6 @@ impl Daemon {
                         log::error!("handling {code:?}: {e:#}");
                         self.engine.reset();
                     }
-                }
-            }
-
-            // Someone else reloaded the layout and may have wiped the pool.
-            if self.pool.mapping_changed() {
-                log::info!("keyboard mapping changed, restoring the keycode pool");
-                if let Err(e) = self.pool.reapply() {
-                    log::error!("restoring the keycode pool: {e:#}");
                 }
             }
         }

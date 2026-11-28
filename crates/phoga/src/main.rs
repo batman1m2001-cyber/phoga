@@ -8,6 +8,7 @@ mod daemon;
 mod doctor;
 mod hotkey;
 mod install;
+mod poolcheck;
 mod selftest;
 mod tray;
 
@@ -58,6 +59,8 @@ enum Command {
     Install,
     /// Type into a fake keyboard and check what arrives in a real window.
     Selftest,
+    /// Count the keymap changes the keycode pool causes. Touches no input device.
+    PoolCheck,
     /// Print the effective configuration, or write it to disk.
     Config {
         /// Write the current values to the config file.
@@ -113,6 +116,7 @@ fn main() -> Result<()> {
         Command::Doctor => doctor::run(&cfg),
         Command::Install => install::run(),
         Command::Selftest => selftest::run(&cfg),
+        Command::PoolCheck => poolcheck::run(),
         Command::Config { write } => {
             if write {
                 let path = cfg.save()?;

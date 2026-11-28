@@ -33,7 +33,7 @@ use phoga_engine::chars;
 use phoga_input::keyboard::{self, CharResolver, Keystroke};
 use std::collections::{HashMap, HashSet};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{self, ConnectionExt, Keysym};
+use x11rb::protocol::xproto::{ConnectionExt, Keysym};
 use x11rb::rust_connection::RustConnection;
 
 /// X11 keycode `n` is Linux evdev keycode `n - 8`.
@@ -100,8 +100,10 @@ struct Slot {
 pub struct Stats {
     /// Characters typed straight from a keycode already bound to them.
     pub hits: u64,
-    /// Characters that needed a keycode rebound first, costing a round trip to X.
+    /// Characters that needed a keycode rebound first, costing a keymap change.
     pub misses: u64,
+    /// Bindings found overwritten by someone else and put back.
+    pub repairs: u64,
     /// Characters phoga had nowhere to put, and therefore could not type.
     pub dropped: u64,
 }
@@ -117,6 +119,24 @@ impl Stats {
 }
 
 /// A set of X11 keycodes claimed for typing Vietnamese.
+///
+/// # The one rule: never write in response to a notification
+///
+/// Changing the keyboard mapping is the most expensive thing phoga can do to a desktop.
+/// Every `ChangeKeyboardMapping` makes the X server notify *every* client, and every
+/// client — the compositor, each browser, each editor — reloads its keymap in response.
+///
+/// An earlier version listened for `MappingNotify` and rewrote the whole pool whenever
+/// one arrived, to recover from someone else reloading the layout. But its own writes
+/// produce `MappingNotify` too, and the code meant to discard those was missing from one
+/// path. The result was a loop that rewrote all eighteen keycodes on every keystroke and
+/// every mouse click, which stalled GNOME Shell's input handling so badly that the
+/// keyboard and mouse both stopped responding.
+///
+/// So this type has no notification handling at all, and cannot grow that bug back.
+/// Instead it checks a binding at the moment it is about to be used — one read-only round
+/// trip — and writes only if that specific keycode is wrong. A healthy pool therefore
+/// issues zero keymap changes no matter what notifications fly past.
 pub struct Pool {
     conn: RustConnection,
     slots: Vec<Slot>,
@@ -128,12 +148,15 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// Connect to X, find the unused keycodes and bind the seed characters.
+    /// Connect to X and work out which keycodes are available. Writes nothing.
+    ///
+    /// Read-only on purpose, so `phoga doctor` can inspect the pool without disturbing a
+    /// running daemon's bindings. Call [`Pool::establish`] to actually bind characters.
     ///
     /// `settle` is how long to wait after rebinding a keycode before using it. Toolkits
     /// cache the keyboard mapping and refresh it when the server tells them it changed,
     /// so a character typed in the same instant as the rebind can be read against the old
-    /// mapping and come out wrong. The wait only happens on a miss.
+    /// mapping and come out wrong. The wait only happens when a binding is written.
     pub fn connect(settle: std::time::Duration) -> Result<Self> {
         let (conn, _screen) = x11rb::connect(None).context("connecting to the X server")?;
         let mut pool = Pool {
@@ -148,8 +171,23 @@ impl Pool {
         if pool.slots.is_empty() {
             bail!("no free X11 keycodes: phoga has nowhere to put Vietnamese characters");
         }
-        pool.seed()?;
         Ok(pool)
+    }
+
+    /// Write the starting bindings: the seed characters, once.
+    ///
+    /// Call this *after* creating the virtual keyboard. A core-protocol keymap change is
+    /// applied to every keyboard device that exists at that moment; a device created
+    /// later starts from the stock layout and would not know these keycodes.
+    pub fn establish(&mut self) -> Result<()> {
+        let free = self.slots.len();
+        for c in SEED.chars().take(free) {
+            self.bind_lru(c)?;
+        }
+        self.sync().context("syncing the seeded keyboard mapping")?;
+        self.discard_events();
+        log::info!("bound {} characters to X11 keycodes", self.bound.len());
+        Ok(())
     }
 
     /// Wait until the server has processed everything sent so far.
@@ -166,6 +204,15 @@ impl Pool {
         Ok(())
     }
 
+    /// Throw away whatever events the server has sent us.
+    ///
+    /// phoga asks for no events, but `MappingNotify` is delivered to every client
+    /// regardless. They are never acted on — see the type-level docs — and are drained
+    /// only so the connection's queue cannot grow without bound.
+    fn discard_events(&self) {
+        while let Ok(Some(_)) = self.conn.poll_for_event() {}
+    }
+
     /// How many keycodes were claimed.
     pub fn capacity(&self) -> usize {
         self.slots.len()
@@ -175,17 +222,12 @@ impl Pool {
         self.stats
     }
 
-    /// Find the keycodes phoga may use, and take them.
+    /// Find the keycodes phoga may use.
     ///
     /// Two kinds qualify. The obvious one is a keycode the layout leaves empty. The other
     /// is a keycode still holding a binding from an *earlier* phoga: a daemon that was
     /// killed or crashed never got to hand its keycodes back, and without this they would
-    /// look occupied forever. The first restart after a crash would find nothing free and
-    /// refuse to start — and with `Restart=on-failure` in front of it, refuse forever.
-    ///
-    /// Reclaiming on startup rather than releasing on exit is the version that survives
-    /// `SIGKILL`, a panic and a power cut, and it is idempotent: starting twice in a row
-    /// claims the same keycodes.
+    /// look occupied forever, and the first restart after a crash would refuse to start.
     ///
     /// A keycode is only usable if it also fits in a Linux keycode, since phoga types by
     /// sending one through `uinput`. That rules out X keycode 8, which maps to evdev 0,
@@ -203,7 +245,7 @@ impl Pool {
 
         let ours: HashSet<Keysym> = chars::all_non_ascii().into_iter().map(keysym_for).collect();
         let per = map.keysyms_per_keycode.max(1) as usize;
-        let mut reclaimed = Vec::new();
+        let mut reclaimed = 0;
         for (i, syms) in map.keysyms.chunks(per).enumerate() {
             let x_keycode = min + i as u8;
             if x_keycode <= X_KEYCODE_OFFSET {
@@ -211,7 +253,7 @@ impl Pool {
             }
             match classify(syms, &ours) {
                 Claim::Empty => {}
-                Claim::Ours => reclaimed.push(x_keycode),
+                Claim::Ours => reclaimed += 1,
                 Claim::InUse => continue,
             }
             self.slots.push(Slot {
@@ -220,26 +262,10 @@ impl Pool {
                 last_used: 0,
             });
         }
-        if !reclaimed.is_empty() {
-            log::warn!(
-                "reclaimed {} keycode(s) left behind by an earlier phoga: {reclaimed:?}",
-                reclaimed.len()
-            );
-        }
         log::info!(
-            "claimed {} X11 keycodes: {:?}",
-            self.slots.len(),
-            self.slots.iter().map(|s| s.x_keycode).collect::<Vec<_>>()
+            "{} X11 keycodes available ({reclaimed} left over from an earlier phoga)",
+            self.slots.len()
         );
-        Ok(())
-    }
-
-    fn seed(&mut self) -> Result<()> {
-        for c in SEED.chars().take(self.slots.len()) {
-            self.bind_lru(c)?;
-        }
-        self.sync().context("syncing the seeded keyboard mapping")?;
-        self.swallow_own_notifications();
         Ok(())
     }
 
@@ -260,71 +286,55 @@ impl Pool {
                 self.slots[idx].x_keycode
             );
         }
-
-        let keycode = self.slots[idx].x_keycode;
-        self.conn
-            .change_keyboard_mapping(1, keycode, 1, &[keysym_for(c)])
-            .with_context(|| format!("binding {c:?} to X keycode {keycode}"))?;
-
+        self.write(idx, c)?;
         self.slots[idx].bound = Some(c);
         self.bound.insert(c, idx);
         Ok(idx)
     }
 
-    /// Re-send every binding.
-    ///
-    /// Call this on a `MappingNotify`: anything that reloads the layout — plugging in a
-    /// keyboard, a desktop settings change, someone running `setxkbmap` — can wipe the
-    /// pool, and the first sign of it would otherwise be Vietnamese silently not typing.
-    pub fn reapply(&mut self) -> Result<()> {
-        for slot in &self.slots {
-            if let Some(c) = slot.bound {
-                self.conn
-                    .change_keyboard_mapping(1, slot.x_keycode, 1, &[keysym_for(c)])
-                    .with_context(|| format!("rebinding {c:?}"))?;
-            }
-        }
-        self.sync()
-            .context("syncing the restored keyboard mapping")?;
-        log::info!("reapplied {} keycode bindings", self.bound.len());
+    /// Send one binding to the server. The only place a keymap change is issued, apart
+    /// from [`Pool::release`].
+    fn write(&self, idx: usize, c: char) -> Result<()> {
+        let keycode = self.slots[idx].x_keycode;
+        self.conn
+            .change_keyboard_mapping(1, keycode, 1, &[keysym_for(c)])
+            .with_context(|| format!("binding {c:?} to X keycode {keycode}"))?;
         Ok(())
     }
 
-    /// Drain pending X events, reporting whether the mapping changed under us.
-    ///
-    /// Only changes made by *other* clients count. Every binding phoga writes also
-    /// produces a `MappingNotify`, and reacting to those would be a feedback loop:
-    /// reapply, get notified, reapply again, on every keystroke forever. So each of
-    /// phoga's own changes is followed by [`Pool::swallow_own_notifications`], and what
-    /// reaches here is somebody else reloading the layout.
-    pub fn mapping_changed(&mut self) -> bool {
-        let mut changed = false;
-        while let Ok(Some(event)) = self.conn.poll_for_event() {
-            if let x11rb::protocol::Event::MappingNotify(n) = event {
-                if n.request == xproto::Mapping::KEYBOARD {
-                    changed = true;
-                }
-            }
-        }
-        changed
+    /// Does the server still agree that this slot's keycode means `c`? Read-only.
+    fn intact(&self, idx: usize, c: char) -> bool {
+        let keycode = self.slots[idx].x_keycode;
+        let Ok(cookie) = self.conn.get_keyboard_mapping(keycode, 1) else {
+            return false;
+        };
+        let Ok(map) = cookie.reply() else {
+            return false;
+        };
+        map.keysyms.first() == Some(&keysym_for(c))
     }
 
-    /// Discard the `MappingNotify` events phoga's own changes just produced.
-    ///
-    /// Call after a sync, so the server has certainly queued them.
-    fn swallow_own_notifications(&self) {
-        while let Ok(Some(_)) = self.conn.poll_for_event() {}
+    /// Wait for a binding that was just written to take effect everywhere.
+    fn settle_after_write(&self) {
+        // The change must be in effect, and visible to the application, before the key
+        // event arrives by the entirely separate path through the kernel.
+        let _ = self.sync();
+        self.discard_events();
+        std::thread::sleep(self.settle);
     }
 
     /// Release every claimed keycode, leaving the layout as it was found.
     pub fn release(&mut self) -> Result<()> {
         for slot in &self.slots {
-            let _ = self
-                .conn
-                .change_keyboard_mapping(1, slot.x_keycode, 1, &[x11rb::NO_SYMBOL]);
+            if slot.bound.is_some() {
+                let _ =
+                    self.conn
+                        .change_keyboard_mapping(1, slot.x_keycode, 1, &[x11rb::NO_SYMBOL]);
+            }
         }
         self.sync()
             .context("syncing the released keyboard mapping")?;
+        self.discard_events();
         self.bound.clear();
         for slot in &mut self.slots {
             slot.bound = None;
@@ -340,21 +350,30 @@ impl CharResolver for Pool {
         }
         self.clock += 1;
 
-        let idx = match self.bound.get(&c) {
-            Some(&i) => {
-                self.stats.hits += 1;
+        let idx = match self.bound.get(&c).copied() {
+            Some(i) => {
+                // Check before use instead of reacting to notifications. If something
+                // reloaded the layout since this keycode was bound, this is where it is
+                // noticed, and only this one keycode is put back.
+                if self.intact(i, c) {
+                    self.stats.hits += 1;
+                } else {
+                    self.stats.repairs += 1;
+                    log::info!("binding for {c:?} was overwritten, restoring it");
+                    if let Err(e) = self.write(i, c) {
+                        log::error!("cannot type {c:?}: {e:#}");
+                        self.stats.dropped += 1;
+                        return None;
+                    }
+                    self.settle_after_write();
+                }
                 i
             }
             None => {
                 self.stats.misses += 1;
                 match self.bind_lru(c) {
                     Ok(i) => {
-                        // The rebind must be in effect, and visible to the application,
-                        // before the key event arrives by the entirely separate path
-                        // through the kernel.
-                        let _ = self.sync();
-                        self.swallow_own_notifications();
-                        std::thread::sleep(self.settle);
+                        self.settle_after_write();
                         i
                     }
                     Err(e) => {
@@ -365,6 +384,7 @@ impl CharResolver for Pool {
                 }
             }
         };
+        self.discard_events();
 
         self.slots[idx].last_used = self.clock;
         let evdev_code = self.slots[idx].x_keycode - X_KEYCODE_OFFSET;

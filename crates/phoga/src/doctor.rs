@@ -77,7 +77,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     // The X11 keycode pool is the one resource that is genuinely scarce.
     let needed = chars::all_non_ascii().len();
     match phoga_x11::Pool::connect(Duration::from_millis(cfg.remap_settle_ms)) {
-        Ok(mut pool) => {
+        Ok(pool) => {
             let cap = pool.capacity();
             let pct = 100 * cap / needed;
             let level = if cap >= needed {
@@ -103,14 +103,6 @@ pub fn run(cfg: &Config) -> Result<()> {
             }
             if cap < 12 {
                 problems += 1;
-            }
-            // doctor inspects, it does not configure: hand the keycodes back.
-            if let Err(e) = pool.release() {
-                row(
-                    MEH,
-                    "keycode pool",
-                    &format!("could not release the pool: {e:#}"),
-                );
             }
         }
         Err(e) => {
