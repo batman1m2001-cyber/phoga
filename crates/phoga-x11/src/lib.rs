@@ -239,6 +239,7 @@ impl Pool {
             self.bind_lru(c)?;
         }
         self.sync().context("syncing the seeded keyboard mapping")?;
+        self.swallow_own_notifications();
         Ok(())
     }
 
@@ -290,6 +291,12 @@ impl Pool {
     }
 
     /// Drain pending X events, reporting whether the mapping changed under us.
+    ///
+    /// Only changes made by *other* clients count. Every binding phoga writes also
+    /// produces a `MappingNotify`, and reacting to those would be a feedback loop:
+    /// reapply, get notified, reapply again, on every keystroke forever. So each of
+    /// phoga's own changes is followed by [`Pool::swallow_own_notifications`], and what
+    /// reaches here is somebody else reloading the layout.
     pub fn mapping_changed(&mut self) -> bool {
         let mut changed = false;
         while let Ok(Some(event)) = self.conn.poll_for_event() {
@@ -300,6 +307,13 @@ impl Pool {
             }
         }
         changed
+    }
+
+    /// Discard the `MappingNotify` events phoga's own changes just produced.
+    ///
+    /// Call after a sync, so the server has certainly queued them.
+    fn swallow_own_notifications(&self) {
+        while let Ok(Some(_)) = self.conn.poll_for_event() {}
     }
 
     /// Release every claimed keycode, leaving the layout as it was found.
@@ -339,6 +353,7 @@ impl CharResolver for Pool {
                         // before the key event arrives by the entirely separate path
                         // through the kernel.
                         let _ = self.sync();
+                        self.swallow_own_notifications();
                         std::thread::sleep(self.settle);
                         i
                     }

@@ -5,8 +5,10 @@ use evdev::{EventSummary, KeyCode};
 use phoga_engine::{Engine, Transform};
 use phoga_input::{devices, keyboard, CharResolver, Mods, VirtualKeyboard};
 use phoga_x11::Pool;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Config;
@@ -19,8 +21,182 @@ enum Ev {
     Key(KeyCode, i32),
     /// A mouse button went down somewhere, so the caret probably moved.
     Click,
-    /// A reader thread died — usually the device was unplugged.
-    DeviceGone(String),
+}
+
+/// How often to look for keyboards that have appeared or come back.
+const RESCAN: Duration = Duration::from_millis(500);
+
+/// Keeps every keyboard grabbed, including the ones that show up later.
+///
+/// Enumerating once at startup is not enough, and not just for the obvious reason that
+/// people plug keyboards in. A USB device that is reset — by a flaky dongle, a power-save
+/// quirk, or a user-installed watchdog that re-plugs an idle wireless keyboard — vanishes
+/// from `/dev/input` and comes back as a fresh node. Its grab dies with it, and a daemon
+/// that only scanned at startup silently stops composing from then on, with the keyboard
+/// still working perfectly. That failure is invisible: everything types, just in ASCII.
+#[derive(Clone)]
+struct Supervisor {
+    tx: Sender<Ev>,
+    /// evdev node basename → the device name it had when we last dealt with it.
+    ///
+    /// Keyed by name as well as path because a reset device reuses its node number: the
+    /// path alone cannot tell "already grabbed" from "a different device, same node".
+    known: Arc<Mutex<HashMap<String, String>>>,
+    ignore: Vec<String>,
+    only: Vec<String>,
+}
+
+impl Supervisor {
+    fn new(tx: Sender<Ev>, ignore: Vec<String>, only: Vec<String>) -> Self {
+        Supervisor {
+            tx,
+            known: Arc::new(Mutex::new(HashMap::new())),
+            ignore,
+            only,
+        }
+    }
+
+    /// Should this device be touched at all?
+    fn wanted(&self, name: &str) -> bool {
+        if !self.only.is_empty() {
+            return self.only.iter().any(|p| name.contains(p.as_str()));
+        }
+        !self.ignore.iter().any(|p| name.contains(p.as_str()))
+    }
+
+    /// Grab every keyboard and watch every pointer we have not already dealt with.
+    /// Returns how many keyboards were newly grabbed.
+    fn scan(&self) -> usize {
+        let Ok(dir) = std::fs::read_dir("/dev/input") else {
+            return 0;
+        };
+        let mut nodes: Vec<String> = dir
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("event"))
+            .collect();
+        nodes.sort();
+
+        let mut added = 0;
+        for base in nodes {
+            let name = sysfs_name(&base).unwrap_or_default();
+            if self.known.lock().unwrap().get(&base) == Some(&name) {
+                continue;
+            }
+            // Record it before deciding what it is, so a device that turns out to be
+            // neither keyboard nor pointer is not reopened twice a second forever.
+            self.known
+                .lock()
+                .unwrap()
+                .insert(base.clone(), name.clone());
+
+            if name == devices::VIRTUAL_NAME {
+                continue;
+            }
+            if !self.wanted(&name) {
+                log::debug!("not touching {name} ({base})");
+                continue;
+            }
+
+            let path = PathBuf::from("/dev/input").join(&base);
+            let found = match devices::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    // Probably disappeared between the listing and the open. Forget it so
+                    // the next scan tries again.
+                    log::debug!("{base}: {e:#}");
+                    self.forget(&base);
+                    continue;
+                }
+            };
+
+            if devices::is_typing_keyboard(&found.device) {
+                if self.grab(found, &base) {
+                    added += 1;
+                }
+            } else if devices::is_pointer(&found.device) {
+                self.watch_pointer(found, &base);
+            }
+        }
+        added
+    }
+
+    /// Let this node be considered again on the next scan.
+    fn forget(&self, base: &str) {
+        self.known.lock().unwrap().remove(base);
+    }
+
+    fn grab(&self, found: devices::Found, base: &str) -> bool {
+        let mut device = found.device;
+        if let Err(e) = device.grab() {
+            // Not fatal: another process may hold the grab, and the other keyboards are
+            // still worth having.
+            log::warn!("cannot grab {} ({base}): {e}", found.name);
+            self.forget(base);
+            return false;
+        }
+        log::info!("grabbed {} ({})", found.name, found.path.display());
+
+        let tx = self.tx.clone();
+        let known = Arc::clone(&self.known);
+        let base = base.to_string();
+        let name = found.name.clone();
+        std::thread::spawn(move || {
+            loop {
+                match device.fetch_events() {
+                    Ok(events) => {
+                        for ev in events {
+                            if let EventSummary::Key(_, code, value) = ev.destructure() {
+                                if tx.send(Ev::Key(code, value)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("lost {name} ({base}): {e}");
+                        // Drop it from the known set so the supervisor regrabs it when it
+                        // comes back, which for a reset device is a second later.
+                        known.lock().unwrap().remove(&base);
+                        return;
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// Pointers are watched, never grabbed: phoga has no business intercepting clicks, it
+    /// only needs to know the caret moved so the word in progress is dropped.
+    fn watch_pointer(&self, found: devices::Found, base: &str) {
+        let mut device = found.device;
+        let tx = self.tx.clone();
+        let known = Arc::clone(&self.known);
+        let base = base.to_string();
+        std::thread::spawn(move || loop {
+            match device.fetch_events() {
+                Ok(events) => {
+                    for ev in events {
+                        if let EventSummary::Key(_, _, 1) = ev.destructure() {
+                            if tx.send(Ev::Click).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    known.lock().unwrap().remove(&base);
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// A device's name straight from sysfs, so we can tell devices apart without opening them.
+fn sysfs_name(base: &str) -> Option<String> {
+    let path = format!("/sys/class/input/{base}/device/name");
+    Some(std::fs::read_to_string(path).ok()?.trim().to_string())
 }
 
 pub struct Daemon {
@@ -63,11 +239,18 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// Grab every keyboard and run until all of them are gone.
+    /// Grab every keyboard and run.
     pub fn run(&mut self, cfg: &Config) -> Result<()> {
         let (tx, rx) = channel();
-        let grabbed = self.spawn_readers(cfg, &tx)?;
+        let supervisor = Supervisor::new(tx, cfg.ignore_devices.clone(), cfg.only_devices.clone());
+        if !cfg.only_devices.is_empty() {
+            log::info!("restricted to keyboards matching {:?}", cfg.only_devices);
+        }
+        let grabbed = supervisor.scan();
         if grabbed == 0 {
+            // Nothing will be typed, so do not leave Vietnamese keysyms sitting in
+            // someone's keymap on the way out.
+            let _ = self.pool.release();
             bail!("no keyboard to grab");
         }
         log::info!(
@@ -79,86 +262,21 @@ impl Daemon {
             }
         );
 
-        self.pump(rx, grabbed)
+        // Keep looking. A keyboard that is unplugged, reset or added later must be picked
+        // up without a restart; see `Supervisor`.
+        let rescanner = supervisor.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(RESCAN);
+            rescanner.scan();
+        });
+
+        self.pump(rx)
     }
 
-    fn spawn_readers(&mut self, cfg: &Config, tx: &Sender<Ev>) -> Result<usize> {
-        let mut grabbed = 0;
-        for found in devices::keyboards() {
-            if cfg
-                .ignore_devices
-                .iter()
-                .any(|p| found.name.contains(p.as_str()))
-            {
-                log::info!("ignoring {} ({})", found.name, found.path.display());
-                continue;
-            }
-            let mut device = found.device;
-            if let Err(e) = device.grab() {
-                // Not fatal: another process may hold the grab, and the rest of the
-                // keyboards are still worth having.
-                log::warn!("cannot grab {} ({}): {e}", found.name, found.path.display());
-                continue;
-            }
-            log::info!("grabbed {} ({})", found.name, found.path.display());
-            let tx = tx.clone();
-            let name = found.name.clone();
-            std::thread::spawn(move || loop {
-                match device.fetch_events() {
-                    Ok(events) => {
-                        for ev in events {
-                            if let EventSummary::Key(_, code, value) = ev.destructure() {
-                                if tx.send(Ev::Key(code, value)).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("{name}: {e}");
-                        let _ = tx.send(Ev::DeviceGone(name));
-                        return;
-                    }
-                }
-            });
-            grabbed += 1;
-        }
-
-        // Pointers are watched, never grabbed: phoga has no business intercepting clicks,
-        // it only needs to know the caret moved so the word in progress is dropped.
-        for found in devices::pointers() {
-            let mut device = found.device;
-            let tx = tx.clone();
-            std::thread::spawn(move || loop {
-                match device.fetch_events() {
-                    Ok(events) => {
-                        for ev in events {
-                            if let EventSummary::Key(_, _, 1) = ev.destructure() {
-                                if tx.send(Ev::Click).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => return,
-                }
-            });
-        }
-        Ok(grabbed)
-    }
-
-    fn pump(&mut self, rx: Receiver<Ev>, mut live: usize) -> Result<()> {
+    fn pump(&mut self, rx: Receiver<Ev>) -> Result<()> {
         for ev in rx {
             match ev {
                 Ev::Click => self.engine.reset(),
-                Ev::DeviceGone(name) => {
-                    live -= 1;
-                    log::warn!("lost {name}, {live} keyboard(s) left");
-                    if live == 0 {
-                        log::info!("no keyboards left, exiting");
-                        return Ok(());
-                    }
-                }
                 Ev::Key(code, value) => {
                     if let Err(e) = self.on_key(code, value) {
                         // A failed edit must not take the daemon down: the keyboard is
@@ -169,7 +287,7 @@ impl Daemon {
                 }
             }
 
-            // Something reloaded the layout and may have wiped the pool.
+            // Someone else reloaded the layout and may have wiped the pool.
             if self.pool.mapping_changed() {
                 log::info!("keyboard mapping changed, restoring the keycode pool");
                 if let Err(e) = self.pool.reapply() {

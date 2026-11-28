@@ -49,17 +49,19 @@ means granting it the ability to synthesise keystrokes.
 If IBus is running, switch its engine to English — otherwise both will try to compose.
 
 `phoga selftest` is the one worth running. `doctor` checks that the pieces are present;
-`selftest` builds a fake keyboard for the daemon to grab, opens an X window to stand in for
-an application, types into the fake keyboard and reads what actually arrived. It covers the
-grab, the engine, the keycode pool and the backspaces in one go:
+`selftest` checks that they add up. It takes about ten seconds and does not disturb the
+session it runs in — see [Testing without breaking the session](#testing-without-breaking-the-session).
 
 ```
-  [ ok ] tieengs    → tiếng
-  [ ok ] nuowcs     → nước
-  [ ok ] quas       → quá
-  [ ok ] +backspace → tiến
+  [ ok ] tieengs     → tiếng
+  [ ok ] nuowcs      → nước
+  [ ok ] quas        → quá
+  [ ok ] nguoiwf     → người
+  [ ok ] hoaf        → hòa
+  [ ok ] +backspace  → tiến
+  [ ok ] replugged   → tiếng
 
-Vietnamese typing works end to end.
+Vietnamese typing works: engine, keycode pool, backspace and replug.
 ```
 
 ## Typing
@@ -92,7 +94,12 @@ toggle = "ctrl+shift"
 enabled_at_start = true
 remap_settle_ms = 10
 ignore_devices = []         # evdev name substrings to leave alone
+only_devices = []           # if set, grab ONLY keyboards matching these
 ```
+
+`only_devices` (also `--only-device`, repeatable) is the inverse of `ignore_devices` and
+the safer one when experimenting: a daemon restricted to one device cannot take over the
+keyboard you are typing on.
 
 `tone_style` is the one setting worth knowing about. Both spellings are accepted
 Vietnamese; `traditional` puts the mark on the first vowel of `oa`, `oe` and `uy`, which is
@@ -136,6 +143,27 @@ the onset, not the nucleus, so the tone goes on the vowel after them: `quá` and
 `qúa` and `gía`. Getting that wrong is the classic giveaway of a broken Vietnamese IME, so
 it has its own tests.
 
+### Testing without breaking the session
+
+`phoga selftest` has to type on a keyboard and read what a real X server makes of it,
+inside the session someone is using. The first version did that by taking keyboard focus
+with a 1×1 window and reading `KeyPress` events. It worked and it was unusable: while it
+ran, everything the person typed went into an invisible window instead of their editor, so
+the desktop appeared to hang — and their keystrokes landed in the test and corrupted its
+results. A measurement that destroys what it measures.
+
+The current version touches nothing:
+
+- the daemon under test runs with `--only-device`, restricted to a fake keyboard, so the
+  real keyboards are never grabbed and typing keeps working throughout;
+- its output is intercepted with `EVIOCGRAB` on its own virtual keyboard, at the kernel
+  level, so the X server never receives it and nothing is typed into any application;
+- no window is created and focus is never changed.
+
+Each emitted keycode is still resolved against the live X keyboard mapping, which is the
+question that matters: does the X server agree that this keycode means `ế`? The one hop it
+does not cover is X server to toolkit to text field.
+
 ### Typing characters that have no key
 
 A `uinput` device sends keycodes, and X11 turns a keycode into a character by looking it up
@@ -170,8 +198,10 @@ Read this part. It is the honest list.
   grab when the process's file descriptors close, so your keyboard cannot be left dead —
   but a hang would be felt immediately, which is why the service has a short
   `TimeoutStopSec`.
-- **Keyboards are enumerated once, at startup.** Plug in a keyboard while phoga is running
-  and it will not be grabbed until the daemon restarts.
+- **Removing IBus breaks text input in applications that are already running**, until each
+  is restarted or you log out. They were started with `GTK_IM_MODULE=ibus` and keep trying
+  to load a module that is no longer installed. This catches people out because it looks
+  like phoga's fault: the keyboard works everywhere except one window you had open.
 - **Telex eats some English words.** `down` becomes `dơn`, because that is what Telex
   means. `spell_check` rejects diacritics that would make a word impossible in Vietnamese,
   but it is a shape check and not a dictionary, so it cannot save `test` from `tét` — that
@@ -181,10 +211,9 @@ Read this part. It is the honest list.
 
 ## Status
 
-Early, but it works: 41 tests, and `phoga selftest` passes end to end on Ubuntu 22.04 /
-X11 / GNOME 42, typing through a real X server into a real window. It has far less mileage
-on it than Unikey or ibus-bamboo have. Bug reports with the output of `phoga doctor` and
-`phoga selftest` are the useful kind.
+Early, but it works: 41 tests, and `phoga selftest` passes all nine cases on Ubuntu 22.04 /
+X11 / GNOME 42, repeatably. It has far less mileage on it than Unikey or ibus-bamboo have.
+Bug reports with the output of `phoga doctor` and `phoga selftest` are the useful kind.
 
 ## License
 

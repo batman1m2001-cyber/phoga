@@ -30,6 +30,12 @@ pub struct Config {
     /// Keyboards to leave alone, matched against the evdev device name. Useful for
     /// barcode scanners, macro pads and anything else that types on its own.
     pub ignore_devices: Vec<String>,
+    /// If non-empty, grab *only* keyboards whose evdev name contains one of these.
+    ///
+    /// The inverse of `ignore_devices`, and the safer one to reach for when testing: a
+    /// daemon restricted to a single device cannot take over the keyboard someone is
+    /// actually using.
+    pub only_devices: Vec<String>,
 }
 
 impl Default for Config {
@@ -42,6 +48,7 @@ impl Default for Config {
             enabled_at_start: true,
             remap_settle_ms: 10,
             ignore_devices: Vec::new(),
+            only_devices: Vec::new(),
         }
     }
 }

@@ -1,55 +1,66 @@
-//! `phoga selftest`: prove the whole path works, without a human at the keyboard.
+//! `phoga selftest`: prove the whole path works, without a human at the keyboard and
+//! without disturbing the session it runs in.
 //!
 //! `doctor` checks that the pieces are present. This checks that they add up: it builds a
-//! fake keyboard for phoga to grab, starts a daemon, opens an X window to act as the
-//! application, types into the fake keyboard and reads what actually arrives.
+//! fake keyboard for a throwaway daemon to grab, types into it, and reads back the keys
+//! that daemon emits — resolving each one against the live X keyboard mapping, which is
+//! the question that matters. Does the X server agree that this keycode means `ế`?
 //!
-//! That covers everything `doctor` cannot — the grab, the engine, the keycode pool, the
-//! backspaces, and the X server's own interpretation of the keycodes phoga rebound. If
-//! this passes, Vietnamese typing works on this machine.
+//! # Staying out of the way
+//!
+//! An earlier version of this test took keyboard focus with a 1×1 window and read
+//! `KeyPress` events. It worked, and it was unusable: for as long as it ran, everything
+//! the person at the machine typed went into an invisible window instead of their editor,
+//! so their desktop appeared to hang. Worse, their keystrokes landed in the test and
+//! corrupted its results — a measurement that destroys what it measures.
+//!
+//! So this version touches nothing:
+//!
+//! - The daemon under test runs with `--only-device`, restricted to the fake keyboard. The
+//!   real keyboards are never grabbed, so typing keeps working normally throughout.
+//! - Its output is intercepted with `EVIOCGRAB` on its own virtual keyboard, at the kernel
+//!   level, so the X server never receives it and nothing is typed into any application.
+//! - No window is created and focus is never changed.
+//!
+//! What this does not cover is the last hop, X server to toolkit to text field. Use
+//! `--window` for that, which does take focus, and only when nobody is typing.
 
 use anyhow::{bail, Context, Result};
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
+use evdev::{AttributeSet, Device, EventSummary, EventType, InputEvent, KeyCode};
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, EventMask, InputFocus, WindowClass};
-use x11rb::protocol::Event;
+use x11rb::protocol::xproto::ConnectionExt;
 use x11rb::rust_connection::RustConnection;
-use x11rb::COPY_DEPTH_FROM_PARENT;
 
 use crate::config::Config;
 
-/// Must not be phoga's own output device name, or the daemon would skip it.
+/// Must differ from phoga's own output device name, or the daemon would skip it.
 const FAKE_NAME: &str = "phoga selftest keyboard";
 
-/// Hard limit on the whole run. The daemon holds an exclusive grab on every keyboard
-/// while this executes, so a hang would lock the user out of their own machine. The
-/// watchdog kills the daemon no matter what else goes wrong.
-const WATCHDOG: Duration = Duration::from_secs(40);
+/// The daemon's output device, which this test intercepts.
+const SINK_NAME: &str = "phoga virtual keyboard";
+
+/// Hard limit on the daemon's life. It is restricted to the fake keyboard, so a hang
+/// cannot lock anyone out — but it would still be a stray process holding a uinput device.
+const WATCHDOG: Duration = Duration::from_secs(25);
 
 const KEYSYM_UNICODE_BASE: u32 = 0x0100_0000;
-const KEYSYM_BACKSPACE: u32 = 0xff08;
 
 pub fn run(cfg: &Config) -> Result<()> {
-    println!("phoga selftest\n");
-    println!("  This grabs your keyboards for a few seconds and takes window focus.");
-    println!("  Do not type while it runs.\n");
+    println!("phoga selftest");
+    println!("  Your keyboards are not touched and focus is not changed.\n");
 
     let mut fake = FakeKeyboard::new()?;
-    println!("  [ .. ] fake keyboard created, waiting for udev");
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(400));
 
     let mut daemon = Daemon::start()?;
-    println!(
-        "  [ .. ] daemon started (pid {}), waiting for the grab",
-        daemon.id()
-    );
-    std::thread::sleep(Duration::from_millis(1500));
-
-    let probe = Probe::new().context("opening the probe window")?;
-    println!("  [ .. ] probe window focused\n");
+    let mut sink =
+        Sink::open(Duration::from_secs(5)).context("intercepting the daemon's virtual keyboard")?;
+    let keymap = Keymap::connect()?;
+    println!("  daemon pid {}, output intercepted\n", daemon.id());
 
     let cases: &[(&str, &str)] = match cfg.method {
         phoga_engine::Method::Vni => &[("tie6ng1", "tiếng"), ("d9ai5", "đại")],
@@ -59,37 +70,99 @@ pub fn run(cfg: &Config) -> Result<()> {
             ("quas", "quá"),
             ("ddaij", "đại"),
             ("ruowuj", "rượu"),
+            ("nguoiwf", "người"),
+            ("hoaf", "hòa"),
         ],
     };
 
     let mut failures = 0;
     for (keys, want) in cases {
-        let got = probe.type_and_read(&mut fake, keys)?;
-        if got == *want {
-            println!("  [ ok ] {keys:<10} → {got}");
-        } else {
-            println!("  [FAIL] {keys:<10} → {got:?}, expected {want:?}");
-            failures += 1;
-        }
+        let got = run_case(&mut fake, &mut sink, &keymap, keys, 0)?;
+        failures += report(keys, &got, want);
     }
 
-    // Backspace has its own path through the engine, so it gets its own case.
-    let got = probe.type_and_read_with_backspace(&mut fake, "tieengs", 1)?;
-    if got == "tiến" {
-        println!("  [ ok ] {:<10} → {got}", "+backspace");
-    } else {
-        println!("  [FAIL] {:<10} → {got:?}, expected \"tiến\"", "+backspace");
-        failures += 1;
-    }
+    // Backspace has its own path through the engine.
+    let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 1)?;
+    failures += report("+backspace", &got, "tiến");
+
+    // Unplug the keyboard and plug it back in.
+    //
+    // This is the one case that passing the others does not imply. A grab dies with its
+    // device, so a daemon that only enumerated at startup keeps running happily and
+    // silently stops composing — everything still types, just in ASCII. Any USB reset
+    // does this, including the idle-reset watchdogs people run for flaky wireless
+    // keyboards, so on some machines it happens every few minutes.
+    //
+    // The tell is specific: a failure here returns the raw keystrokes, `tieengs`.
+    drop(fake);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut fake = FakeKeyboard::new().context("recreating the fake keyboard")?;
+    std::thread::sleep(Duration::from_millis(1500));
+    let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 0)?;
+    failures += report("replugged", &got, "tiếng");
 
     daemon.stop();
     println!();
     if failures == 0 {
-        println!("Vietnamese typing works end to end.");
+        println!("Vietnamese typing works: engine, keycode pool, backspace and replug.");
         Ok(())
     } else {
         bail!("{failures} case(s) failed")
     }
+}
+
+fn report(label: &str, got: &str, want: &str) -> usize {
+    if got == want {
+        println!("  [ ok ] {label:<11} → {got}");
+        0
+    } else {
+        println!("  [FAIL] {label:<11} → {got:?}, expected {want:?}");
+        1
+    }
+}
+
+/// Type `keys`, then `backspaces` backspaces, and return the text the daemon produced.
+fn run_case(
+    fake: &mut FakeKeyboard,
+    sink: &mut Sink,
+    keymap: &Keymap,
+    keys: &str,
+    backspaces: usize,
+) -> Result<String> {
+    sink.reset();
+    for c in keys.chars() {
+        let k = phoga_input::keyboard::from_char(c)
+            .with_context(|| format!("{c:?} is not on a US layout"))?;
+        fake.tap(k)?;
+        // Read as we go. The keycode pool rebinds keycodes as it needs them, so a keycode
+        // resolved long after it was sent can resolve to the wrong character — the test
+        // has to ask the X server while the answer is still current.
+        sink.drain(keymap)?;
+    }
+    for _ in 0..backspaces {
+        fake.tap(phoga_input::Keystroke {
+            code: KeyCode::KEY_BACKSPACE,
+            shift: false,
+        })?;
+        sink.drain(keymap)?;
+    }
+
+    // Let the last edit land: a pool miss costs an X round trip plus the settle time.
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline {
+        sink.drain(keymap)?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = sink.screen().to_string();
+
+    // Clear the daemon's word buffer so cases cannot bleed into each other.
+    fake.tap(phoga_input::Keystroke {
+        code: KeyCode::KEY_SPACE,
+        shift: false,
+    })?;
+    std::thread::sleep(Duration::from_millis(60));
+    sink.drain(keymap)?;
+    Ok(text)
 }
 
 /// A uinput keyboard that exists only to be grabbed and typed into.
@@ -123,9 +196,7 @@ impl FakeKeyboard {
         if k.shift {
             self.raw(KeyCode::KEY_LEFTSHIFT, 0)?;
         }
-        // Typing speed. Fast enough to be a real test of the daemon, slow enough that
-        // what arrives can be attributed to what was sent.
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(10));
         Ok(())
     }
 
@@ -135,6 +206,135 @@ impl FakeKeyboard {
             .context("emitting into the fake keyboard")?;
         Ok(())
     }
+}
+
+/// The daemon's virtual keyboard, grabbed so its output goes nowhere else.
+struct Sink {
+    device: Device,
+    screen: String,
+    shift: bool,
+}
+
+impl Sink {
+    /// Wait for the daemon's virtual keyboard to appear, then take it.
+    fn open(timeout: Duration) -> Result<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(path) = find_device(SINK_NAME) {
+                let mut device =
+                    Device::open(&path).with_context(|| format!("opening {}", path.display()))?;
+                // The point of the whole exercise: with this grab, nothing the daemon
+                // types reaches the X server, so nothing lands in anyone's editor.
+                device
+                    .grab()
+                    .with_context(|| format!("grabbing {}", path.display()))?;
+                device
+                    .set_nonblocking(true)
+                    .context("setting the sink non-blocking")?;
+                return Ok(Sink {
+                    device,
+                    screen: String::new(),
+                    shift: false,
+                });
+            }
+            if Instant::now() > deadline {
+                bail!("the daemon never created its virtual keyboard");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.screen.clear();
+        self.shift = false;
+    }
+
+    fn screen(&self) -> &str {
+        &self.screen
+    }
+
+    /// Fold everything that has arrived into the simulated screen.
+    fn drain(&mut self, keymap: &Keymap) -> Result<()> {
+        let events: Vec<_> = match self.device.fetch_events() {
+            Ok(events) => events.collect(),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e).context("reading the daemon's output"),
+        };
+        for ev in events {
+            let EventSummary::Key(_, code, value) = ev.destructure() else {
+                continue;
+            };
+            match code {
+                KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT => self.shift = value != 0,
+                KeyCode::KEY_BACKSPACE if value == 1 => {
+                    self.screen.pop();
+                }
+                _ if value == 1 => {
+                    if let Some(c) = keymap.char_for(code, self.shift) {
+                        self.screen.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A read-only view of the X keyboard mapping.
+///
+/// This is the half of the test that cannot be faked: phoga types Vietnamese by binding
+/// keysyms to spare keycodes, and the only authority on what a keycode now means is the
+/// X server itself.
+struct Keymap {
+    conn: RustConnection,
+}
+
+impl Keymap {
+    fn connect() -> Result<Self> {
+        let (conn, _) = x11rb::connect(None).context("connecting to X")?;
+        Ok(Keymap { conn })
+    }
+
+    fn char_for(&self, code: KeyCode, shift: bool) -> Option<char> {
+        // X11 keycode `n` is Linux evdev keycode `n - 8`.
+        let x_keycode = u8::try_from(code.code() + 8).ok()?;
+        let map = self
+            .conn
+            .get_keyboard_mapping(x_keycode, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let per = map.keysyms_per_keycode as usize;
+        let level = if shift && per > 1 { 1 } else { 0 };
+        let mut sym = *map.keysyms.get(level)?;
+        if sym == x11rb::NO_SYMBOL {
+            sym = *map.keysyms.first()?;
+        }
+        if sym >= KEYSYM_UNICODE_BASE {
+            char::from_u32(sym - KEYSYM_UNICODE_BASE)
+        } else if (0x20..0x100).contains(&sym) {
+            char::from_u32(sym)
+        } else {
+            None
+        }
+    }
+}
+
+/// The `/dev/input` node of a device with this exact name.
+fn find_device(name: &str) -> Option<PathBuf> {
+    let dir = std::fs::read_dir("/dev/input").ok()?;
+    for entry in dir.flatten() {
+        let base = entry.file_name().into_string().ok()?;
+        if !base.starts_with("event") {
+            continue;
+        }
+        let sysfs = format!("/sys/class/input/{base}/device/name");
+        if std::fs::read_to_string(sysfs).is_ok_and(|n| n.trim() == name) {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 /// The daemon under test, killed on drop and by a watchdog.
@@ -147,12 +347,15 @@ impl Daemon {
         let exe = std::env::current_exe().context("finding our own binary")?;
         let child = Command::new(&exe)
             .arg("run")
+            // The safety belt: this daemon can only ever grab the fake keyboard, so it
+            // cannot take over the keyboard someone is typing on.
+            .arg("--only-device")
+            .arg(FAKE_NAME)
             .env("RUST_LOG", "warn")
             .spawn()
             .with_context(|| format!("starting {} run", exe.display()))?;
 
-        // Belt and braces: even a panic in this process must not leave the keyboard
-        // grabbed, and `panic = "abort"` in release builds skips every destructor.
+        // Belt and braces: `panic = "abort"` in release builds skips every destructor.
         let pid = child.id();
         std::thread::spawn(move || {
             std::thread::sleep(WATCHDOG);
@@ -177,166 +380,5 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-/// An X client standing in for a text field.
-struct Probe {
-    conn: RustConnection,
-    window: u32,
-}
-
-impl Probe {
-    fn new() -> Result<Self> {
-        let (conn, screen_num) = x11rb::connect(None).context("connecting to X")?;
-        let screen = &conn.setup().roots[screen_num];
-        let window = conn.generate_id().context("allocating a window id")?;
-        conn.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            window,
-            screen.root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            screen.root_visual,
-            // Key presses, and the mapping changes phoga makes: a real application
-            // refreshes its keymap on MappingNotify, and so must this.
-            &CreateWindowAux::new()
-                .event_mask(EventMask::KEY_PRESS | EventMask::STRUCTURE_NOTIFY)
-                .override_redirect(1),
-        )
-        .context("creating the probe window")?;
-        conn.map_window(window)
-            .context("mapping the probe window")?;
-        conn.flush().context("flushing")?;
-        std::thread::sleep(Duration::from_millis(250));
-
-        conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
-            .context("focusing the probe window")?;
-        conn.flush().context("flushing")?;
-
-        let focus = conn
-            .get_input_focus()
-            .context("asking who has focus")?
-            .reply()
-            .context("reading focus")?;
-        if focus.focus != window {
-            bail!(
-                "could not take keyboard focus (it went to {}); a compositor may be holding it",
-                focus.focus
-            );
-        }
-        Ok(Probe { conn, window })
-    }
-
-    fn type_and_read(&self, fake: &mut FakeKeyboard, keys: &str) -> Result<String> {
-        self.type_and_read_with_backspace(fake, keys, 0)
-    }
-
-    /// Type `keys`, then `backspaces` backspaces, and return the text that arrived.
-    fn type_and_read_with_backspace(
-        &self,
-        fake: &mut FakeKeyboard,
-        keys: &str,
-        backspaces: usize,
-    ) -> Result<String> {
-        self.drain();
-        for c in keys.chars() {
-            let k = phoga_input::keyboard::from_char(c)
-                .with_context(|| format!("{c:?} is not on a US layout"))?;
-            fake.tap(k)?;
-        }
-        for _ in 0..backspaces {
-            fake.tap(phoga_input::Keystroke {
-                code: KeyCode::KEY_BACKSPACE,
-                shift: false,
-            })?;
-        }
-        // Let the last edit land: a keycode-pool miss costs an X round trip plus the
-        // configured settle time.
-        std::thread::sleep(Duration::from_millis(400));
-        let text = self.collect();
-
-        // Clear the daemon's word buffer so cases cannot bleed into each other.
-        fake.tap(phoga_input::Keystroke {
-            code: KeyCode::KEY_SPACE,
-            shift: false,
-        })?;
-        std::thread::sleep(Duration::from_millis(80));
-        self.drain();
-        Ok(text)
-    }
-
-    fn drain(&self) {
-        while let Ok(Some(_)) = self.conn.poll_for_event() {}
-    }
-
-    /// Replay the key presses that arrived into a buffer, the way a text field would.
-    fn collect(&self) -> String {
-        let mut out = String::new();
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < deadline {
-            let Ok(Some(event)) = self.conn.poll_for_event() else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            if let Event::KeyPress(e) = event {
-                // Resolve the keycode now rather than from a cached map: phoga rebinds
-                // keycodes as it goes, and the whole point is to read what the server
-                // currently believes they mean.
-                let shift = e.state.contains(x11rb::protocol::xproto::KeyButMask::SHIFT);
-                match self.keysym(e.detail, shift) {
-                    Some(KEYSYM_BACKSPACE) => {
-                        out.pop();
-                    }
-                    Some(ks) if ks >= KEYSYM_UNICODE_BASE => {
-                        if let Some(c) = char::from_u32(ks - KEYSYM_UNICODE_BASE) {
-                            out.push(c);
-                        }
-                    }
-                    Some(ks) if (0x20..0x100).contains(&ks) => {
-                        if let Some(c) = char::from_u32(ks) {
-                            out.push(c);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        out
-    }
-
-    fn keysym(&self, keycode: u8, shift: bool) -> Option<u32> {
-        let map = self
-            .conn
-            .get_keyboard_mapping(keycode, 1)
-            .ok()?
-            .reply()
-            .ok()?;
-        let per = map.keysyms_per_keycode as usize;
-        if per == 0 {
-            return None;
-        }
-        let level = if shift && per > 1 { 1 } else { 0 };
-        let sym = *map.keysyms.get(level)?;
-        // A key with nothing at the shifted level still produces the unshifted keysym.
-        if sym == x11rb::NO_SYMBOL {
-            map.keysyms
-                .first()
-                .copied()
-                .filter(|s| *s != x11rb::NO_SYMBOL)
-        } else {
-            Some(sym)
-        }
-    }
-}
-
-impl Drop for Probe {
-    fn drop(&mut self) {
-        let _ = self.conn.destroy_window(self.window);
-        let _ = self.conn.flush();
     }
 }

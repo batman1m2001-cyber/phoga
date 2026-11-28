@@ -33,6 +33,10 @@ struct Cli {
     /// Override the tone placement style for this run.
     #[arg(long, global = true, value_parser = parse_style)]
     tone_style: Option<ToneStyle>,
+
+    /// Grab only keyboards whose evdev name contains this. Repeatable.
+    #[arg(long = "only-device", global = true, value_name = "NAME")]
+    only_device: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -84,6 +88,9 @@ fn main() -> Result<()> {
     }
     if let Some(s) = cli.tone_style {
         cfg.tone_style = s;
+    }
+    if !cli.only_device.is_empty() {
+        cfg.only_devices = cli.only_device.clone();
     }
 
     match cli.command.unwrap_or(Command::Run) {
