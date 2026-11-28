@@ -1,0 +1,17 @@
+[package]
+name = "phoga-macos"
+description = "phở gà for macOS — Vietnamese input through an event tap, no input source to install"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+phoga-engine = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.24"
+core-foundation = "0.10"
+foreign-types = "0.5"

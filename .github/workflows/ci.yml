@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,3 +17,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # The Linux crates need evdev and do not build here; the engine and the macOS front
+      # end are what ship on a Mac. This is the only place the front end is really linked.
+      - run: cargo clippy -p phoga-engine -p phoga-macos --all-targets -- -D warnings
+      - run: cargo test -p phoga-engine
+      - run: cargo build -p phoga-macos --release
+      - run: ./target/release/phoga-macos --help

@@ -34,6 +34,37 @@ That makes it work the same in VS Code, in a terminal, in a game, and on a login
 
 ## Install
 
+### macOS
+
+```sh
+curl -fsSL https://github.com/batman1m2001-cyber/phoga/releases/latest/download/install-macos.sh | bash
+```
+
+That downloads a universal binary (Apple Silicon and Intel) to `~/.local/bin/phoga` and
+sets it to start at login. No sudo, no Homebrew, no input source to add. macOS then asks
+once whether phoga may control the computer — **System Settings → Privacy & Security →
+Accessibility** — and it starts typing Vietnamese the moment that is switched on.
+
+`Control`+`Shift` toggles (a notification says which way), `Esc` undoes a word. Options go
+after `bash -s --`, for example `… | bash -s -- --method vni`; `phoga --help` lists them.
+
+On macOS phoga is an event tap rather than an input source. A key event there can carry a
+Unicode string, so it types `ế` directly and needs none of the keycode pool described
+below. Things to know:
+
+- **The macOS front end is compiled and linked in CI on a real Mac runner, and its typing
+  logic is shared with Linux and covered by the same tests — but it has not yet been run
+  by hand on a Mac.** Treat the first install as a test and report what you see.
+- It is unsigned (ad-hoc signed). An update is a different binary to macOS, so the
+  Accessibility switch has to be turned on again after each one.
+- Password fields use Secure Input, which blocks every event tap. phoga does nothing
+  there, by design of macOS.
+- No menu bar icon yet.
+- Fields that autocomplete as you type — a browser's address bar, Spotlight — can react
+  oddly to the backspaces phoga sends. Press `Control`+`Shift` there if it gets in the way.
+
+### Linux (X11)
+
 ```sh
 cargo install --git https://github.com/batman1m2001-cyber/phoga phoga
 phoga install     # writes a udev rule and a systemd user service, then tells you
@@ -79,6 +110,22 @@ Telex by default, VNI if you ask:
 
 Press a diacritic key twice to escape it: `ass` is `as`, `aaa` is `aa`.
 
+### Typing English without switching off
+
+Telex eats English: `windows` wants to become `ưindớ`. Two things give it back, and
+neither needs the toggle.
+
+**It comes back by itself at the space** when what was composed cannot be Vietnamese.
+phoga checks the finished word against a table of every written Vietnamese rime; a word
+that does not fit — `windows`, `class`, `your`, `password` — is replaced with exactly the
+keys you typed, before the space lands. Words with no vowel are never touched, so `đc` and
+`đt` stay as you meant them. `auto_restore = false` turns this off.
+
+**`Esc` undoes the word you just typed**, mid-word or straight after the space that ended
+it. This is for the lookalikes no check can catch, because they are real Vietnamese
+syllables: `test` → `tét`, `is` → `í`, `this` → `thí`. `Esc` is only swallowed when there
+is something to undo; otherwise it is an ordinary Escape.
+
 `Ctrl`+`Shift` turns Vietnamese on and off. It fires only when you press and release those
 two by themselves, so it stays out of the way of every `Ctrl`+`Shift`+*key* shortcut you
 already have.
@@ -106,6 +153,8 @@ icon; it is never a reason not to type. `--no-tray` turns it off.
 method = "telex"            # telex | vni | both
 tone_style = "traditional"  # hòa, thủy  |  "modern" → hoà, thuỷ
 spell_check = false
+auto_restore = true         # put English words back at the space
+esc_restores = true         # Esc undoes the word just typed
 toggle = "ctrl+shift"
 enabled_at_start = true
 remap_settle_ms = 10
@@ -138,7 +187,7 @@ what Unikey does out of the box and what most people have typed for twenty years
    X11 → GTK / Qt / Electron / tty / games
 ```
 
-Four crates, and the interesting parts are in their module documentation:
+Five crates, and the interesting parts are in their module documentation:
 
 - **`phoga-engine`** — pure logic, no I/O. Keystrokes in, a `Transform` out: a count of
   backspaces and a string to type. Every character it emits is a single precomposed code
@@ -146,7 +195,10 @@ Four crates, and the interesting parts are in their module documentation:
   design safe.
 - **`phoga-input`** — grabbing keyboards, the virtual keyboard, the US layout both ways.
 - **`phoga-x11`** — the part that needs explaining; see below.
-- **`phoga`** — config, the event loop, `doctor`, `install`.
+- **`phoga`** — the Linux daemon: config, the event loop, the indicator, `doctor`.
+- **`phoga-macos`** — the macOS front end: a Quartz event tap around
+  `phoga_engine::Session`, which holds every decision about what a key should do and is
+  tested without a keyboard.
 
 ### Tone placement
 

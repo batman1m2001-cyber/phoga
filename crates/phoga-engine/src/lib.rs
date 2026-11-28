@@ -29,9 +29,11 @@
 
 pub mod chars;
 pub mod method;
+pub mod session;
 pub mod syllable;
 
 pub use method::{Action, Method, Target};
+pub use session::{Key, Outcome, Session};
 pub use syllable::Letter;
 
 /// The six Vietnamese tones. The discriminants index the rows in [`chars`].
