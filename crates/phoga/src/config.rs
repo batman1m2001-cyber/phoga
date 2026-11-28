@@ -30,6 +30,12 @@ pub struct Config {
     /// Keyboards to leave alone, matched against the evdev device name. Useful for
     /// barcode scanners, macro pads and anything else that types on its own.
     pub ignore_devices: Vec<String>,
+    /// Name for phoga's own virtual keyboard. Changed only by the test harness, so that
+    /// a test daemon's output can be told apart from a running service's.
+    pub virtual_name: String,
+    /// Show the panel indicator. Off is useful for headless runs and for the test
+    /// harness, which would otherwise put a second icon in the panel.
+    pub tray: bool,
     /// If non-empty, grab *only* keyboards whose evdev name contains one of these.
     ///
     /// The inverse of `ignore_devices`, and the safer one to reach for when testing: a
@@ -49,6 +55,8 @@ impl Default for Config {
             remap_settle_ms: 10,
             ignore_devices: Vec::new(),
             only_devices: Vec::new(),
+            virtual_name: phoga_input::devices::VIRTUAL_NAME.to_string(),
+            tray: true,
         }
     }
 }

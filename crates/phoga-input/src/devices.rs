@@ -7,6 +7,30 @@ use std::path::{Path, PathBuf};
 /// The name we give our own virtual keyboard, so we never grab ourselves.
 pub const VIRTUAL_NAME: &str = "phoga virtual keyboard";
 
+/// The fake keyboard `phoga selftest` creates.
+pub const SELFTEST_NAME: &str = "phoga selftest keyboard";
+
+/// The virtual keyboard the daemon under test writes to.
+///
+/// Distinct from [`VIRTUAL_NAME`] so the test can tell its own daemon's output from a
+/// service daemon's. With both called the same thing, the test grabbed whichever node it
+/// found first — and when that was the service's, it swallowed everything the person at
+/// the machine typed for as long as the test ran.
+pub const SELFTEST_SINK_NAME: &str = "phoga selftest output";
+
+/// Every device phoga itself creates is named with this prefix.
+pub const OWN_PREFIX: &str = "phoga ";
+
+/// Is this one of phoga's own devices?
+///
+/// Grabbing one would be a loop at best: phoga reading what phoga just typed. A prefix
+/// rather than a list because the set grows — the daemon's output, the test's fake
+/// keyboard, the test daemon's output — and a device phoga forgot to exclude is not a
+/// small bug.
+pub fn is_own_device(name: &str) -> bool {
+    name.starts_with(OWN_PREFIX)
+}
+
 /// A device we are interested in, with the path kept for logging and for re-opening.
 pub struct Found {
     pub path: PathBuf,
@@ -57,7 +81,7 @@ fn collect(pred: impl Fn(&Device) -> bool) -> Vec<Found> {
     evdev::enumerate()
         .filter_map(|(path, device)| {
             let name = device.name().unwrap_or("<unnamed>").to_string();
-            if name == VIRTUAL_NAME || !pred(&device) {
+            if is_own_device(&name) || !pred(&device) {
                 return None;
             }
             Some(Found { path, name, device })

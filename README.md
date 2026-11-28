@@ -82,6 +82,21 @@ Press a diacritic key twice to escape it: `ass` is `as`, `aaa` is `aa`.
 two by themselves, so it stays out of the way of every `Ctrl`+`Shift`+*key* shortcut you
 already have.
 
+## The indicator
+
+phoga puts a letter in the panel: **V** when Vietnamese is on, a dimmed **E** when it is
+off. Left-click toggles; right-click opens the menu for the input method, the tone style,
+the spell check and the config file.
+
+Without it the toggle hotkey is two modifier keys that leave no trace, and the only way to
+find out which mode you are in is to type something and look. The indicator and the hotkey
+stay in step in both directions: pressing `Ctrl`+`Shift` updates the icon, because the
+daemon owns the state and the menu only ever asks.
+
+It needs a StatusNotifierItem host — on Ubuntu's GNOME that is the AppIndicator extension,
+which is installed by default. If there is none, phoga logs a line and runs without an
+icon; it is never a reason not to type. `--no-tray` turns it off.
+
 ## Configuration
 
 `~/.config/phoga/config.toml`. Write the defaults out with `phoga config --write`.
@@ -95,6 +110,7 @@ enabled_at_start = true
 remap_settle_ms = 10
 ignore_devices = []         # evdev name substrings to leave alone
 only_devices = []           # if set, grab ONLY keyboards matching these
+tray = true                 # show the panel indicator
 ```
 
 `only_devices` (also `--only-device`, repeatable) is the inverse of `ignore_devices` and
@@ -164,6 +180,24 @@ Each emitted keycode is still resolved against the live X keyboard mapping, whic
 question that matters: does the X server agree that this keycode means `ế`? The one hop it
 does not cover is X server to toolkit to text field.
 
+Two rules keep it from colliding with a daemon that is already running, both learned the
+hard way:
+
+- **Every device phoga creates is named `phoga …`, and no daemon grabs a device with that
+  prefix** unless `--only-device` names it. Without this the service grabbed the test's
+  fake keyboard first, so the test's keystrokes went through the *service* and out into
+  whatever window had focus — junk in someone's editor, and a failure the test caused
+  itself.
+- **The test daemon's virtual keyboard has its own name**, `phoga selftest output`. When
+  it shared the service's name, the test grabbed whichever node it found first; when that
+  was the service's, it swallowed everything the person at the machine typed for as long
+  as the test ran.
+
+And nothing is typed until the daemon is observed holding the fake keyboard — its
+`/proc/<pid>/fd` is checked, rather than sleeping and hoping. That is also what makes the
+replug case an assertion instead of a hopeful pause: before the supervisor existed, the
+wait times out.
+
 ### Typing characters that have no key
 
 A `uinput` device sends keycodes, and X11 turns a keycode into a character by looking it up
@@ -206,13 +240,12 @@ Read this part. It is the honest list.
   means. `spell_check` rejects diacritics that would make a word impossible in Vietnamese,
   but it is a shape check and not a dictionary, so it cannot save `test` from `tét` — that
   is a well-formed syllable. Use the toggle.
-- **No tray icon, no on-screen indicator.** The daemon logs its state and that is all.
 - **Not tested with a second keyboard layout.** phoga reads keycodes as US QWERTY.
 
 ## Status
 
-Early, but it works: 41 tests, and `phoga selftest` passes all nine cases on Ubuntu 22.04 /
-X11 / GNOME 42, repeatably. It has far less mileage on it than Unikey or ibus-bamboo have.
+Early, but it works: 44 tests, and `phoga selftest` passes all nine cases on Ubuntu 22.04 /
+X11 / GNOME 42, repeatably, including alongside a running phoga service. It has far less mileage on it than Unikey or ibus-bamboo have.
 Bug reports with the output of `phoga doctor` and `phoga selftest` are the useful kind.
 
 ## License

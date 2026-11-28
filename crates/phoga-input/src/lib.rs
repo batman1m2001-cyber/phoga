@@ -11,6 +11,6 @@ pub mod devices;
 pub mod keyboard;
 pub mod virtual_kbd;
 
-pub use devices::{keyboards, pointers, Found};
+pub use devices::{is_own_device, keyboards, pointers, Found};
 pub use keyboard::{breaks_word, is_modifier, AsciiResolver, CharResolver, Keystroke, Mods};
 pub use virtual_kbd::VirtualKeyboard;

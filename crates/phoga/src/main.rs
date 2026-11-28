@@ -9,6 +9,7 @@ mod doctor;
 mod hotkey;
 mod install;
 mod selftest;
+mod tray;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -37,6 +38,14 @@ struct Cli {
     /// Grab only keyboards whose evdev name contains this. Repeatable.
     #[arg(long = "only-device", global = true, value_name = "NAME")]
     only_device: Vec<String>,
+
+    /// Do not show the panel indicator.
+    #[arg(long, global = true)]
+    no_tray: bool,
+
+    /// Name for phoga's own virtual keyboard. For the test harness.
+    #[arg(long, global = true, value_name = "NAME", hide = true)]
+    virtual_name: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -92,9 +101,15 @@ fn main() -> Result<()> {
     if !cli.only_device.is_empty() {
         cfg.only_devices = cli.only_device.clone();
     }
+    if cli.no_tray {
+        cfg.tray = false;
+    }
+    if let Some(n) = cli.virtual_name.clone() {
+        cfg.virtual_name = n;
+    }
 
     match cli.command.unwrap_or(Command::Run) {
-        Command::Run => daemon::Daemon::new(&cfg)?.run(&cfg),
+        Command::Run => daemon::Daemon::new(&cfg)?.run(),
         Command::Doctor => doctor::run(&cfg),
         Command::Install => install::run(),
         Command::Selftest => selftest::run(&cfg),

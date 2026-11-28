@@ -13,14 +13,18 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::hotkey::{Hotkey, Watcher};
+use crate::tray::{Cmd, Indicator};
+use ksni::blocking::{Handle, TrayMethods};
 
 /// Something that happened and the loop has to react to.
-enum Ev {
+pub(crate) enum Ev {
     /// A key event from a grabbed keyboard: `(code, value)`, value 1 press, 0 release,
     /// 2 auto-repeat.
     Key(KeyCode, i32),
     /// A mouse button went down somewhere, so the caret probably moved.
     Click,
+    /// The user asked for something from the indicator menu.
+    Cmd(Cmd),
 }
 
 /// How often to look for keyboards that have appeared or come back.
@@ -56,10 +60,18 @@ impl Supervisor {
         }
     }
 
+    /// Did the configuration ask for this device by name?
+    fn named_explicitly(&self, name: &str) -> bool {
+        self.only.iter().any(|p| name.contains(p.as_str()))
+    }
+
     /// Should this device be touched at all?
+    ///
+    /// `only` is explicit intent and overrides everything, which is how `phoga selftest`
+    /// gets to grab the fake keyboard that every other daemon is required to ignore.
     fn wanted(&self, name: &str) -> bool {
         if !self.only.is_empty() {
-            return self.only.iter().any(|p| name.contains(p.as_str()));
+            return self.named_explicitly(name);
         }
         !self.ignore.iter().any(|p| name.contains(p.as_str()))
     }
@@ -90,7 +102,9 @@ impl Supervisor {
                 .unwrap()
                 .insert(base.clone(), name.clone());
 
-            if name == devices::VIRTUAL_NAME {
+            // phoga's own devices are off limits unless --only-device names one, which
+            // is how the test harness gets at its fake keyboard.
+            if devices::is_own_device(&name) && !self.named_explicitly(&name) {
                 continue;
             }
             if !self.wanted(&name) {
@@ -200,6 +214,7 @@ fn sysfs_name(base: &str) -> Option<String> {
 }
 
 pub struct Daemon {
+    cfg: Config,
     engine: Engine,
     pool: Pool,
     vkbd: VirtualKeyboard,
@@ -213,6 +228,9 @@ pub struct Daemon {
     /// Key presses phoga swallowed, whose releases must be swallowed too.
     consumed: BTreeSet<KeyCode>,
     toggle: Watcher,
+    /// The panel indicator, absent until it has registered — and for good if no
+    /// status-notifier host is running.
+    tray: Arc<Mutex<Option<Handle<Indicator>>>>,
 }
 
 impl Daemon {
@@ -221,11 +239,12 @@ impl Daemon {
         let pool = Pool::connect(Duration::from_millis(cfg.remap_settle_ms))?;
         log::info!("X11 keycode pool: {} slots", pool.capacity());
 
-        let vkbd = VirtualKeyboard::new()?;
+        let vkbd = VirtualKeyboard::new(&cfg.virtual_name)?;
         // The pool reads the keyboard mapping, and creating the virtual keyboard makes
         // the X server rebuild it. Doing it in this order and then reapplying means the
         // bindings survive our own device showing up.
         let mut daemon = Daemon {
+            cfg: cfg.clone(),
             engine: Engine::new(cfg.engine()),
             pool,
             vkbd,
@@ -233,6 +252,7 @@ impl Daemon {
             held: BTreeSet::new(),
             consumed: BTreeSet::new(),
             toggle: Watcher::new(hotkey),
+            tray: Arc::new(Mutex::new(None)),
         };
         daemon.pool.reapply()?;
         daemon.engine.set_enabled(cfg.enabled_at_start);
@@ -240,11 +260,18 @@ impl Daemon {
     }
 
     /// Grab every keyboard and run.
-    pub fn run(&mut self, cfg: &Config) -> Result<()> {
+    pub fn run(&mut self) -> Result<()> {
         let (tx, rx) = channel();
-        let supervisor = Supervisor::new(tx, cfg.ignore_devices.clone(), cfg.only_devices.clone());
-        if !cfg.only_devices.is_empty() {
-            log::info!("restricted to keyboards matching {:?}", cfg.only_devices);
+        let supervisor = Supervisor::new(
+            tx.clone(),
+            self.cfg.ignore_devices.clone(),
+            self.cfg.only_devices.clone(),
+        );
+        if !self.cfg.only_devices.is_empty() {
+            log::info!(
+                "restricted to keyboards matching {:?}",
+                self.cfg.only_devices
+            );
         }
         let grabbed = supervisor.scan();
         if grabbed == 0 {
@@ -270,13 +297,128 @@ impl Daemon {
             rescanner.scan();
         });
 
+        // The indicator is optional on purpose. A missing status-notifier host — a bare
+        // window manager, a GNOME without the AppIndicator extension — is a reason to go
+        // without an icon, never a reason to refuse to type.
+        if self.cfg.tray {
+            self.start_tray(tx);
+        }
+
         self.pump(rx)
+    }
+
+    /// Bring up the panel indicator, off the event loop.
+    ///
+    /// Registering with the status-notifier host is a D-Bus round trip to GNOME Shell,
+    /// and it is not always quick: it has been seen to take forty seconds on a busy
+    /// shell. Doing it on the main thread would stall the event loop for that long, and
+    /// because the keyboards are already grabbed by then, the keystrokes would not be
+    /// lost — they would queue up and all land at once when it finished, which is worse.
+    fn start_tray(&mut self, tx: Sender<Ev>) {
+        let slot = Arc::clone(&self.tray);
+        let indicator = Indicator::new(
+            tx,
+            self.engine.is_enabled(),
+            self.cfg.method,
+            self.cfg.tone_style,
+            self.cfg.spell_check,
+            self.cfg.toggle.clone(),
+        );
+        std::thread::spawn(move || match indicator.spawn() {
+            Ok(handle) => {
+                log::info!("panel indicator registered");
+                *slot.lock().unwrap() = Some(handle);
+            }
+            // Not fatal: a bare window manager, or a GNOME without the AppIndicator
+            // extension, is a reason to go without an icon, never a reason not to type.
+            Err(e) => log::warn!("no panel indicator: {e}"),
+        });
+    }
+
+    /// Push the current state out to the indicator.
+    ///
+    /// The daemon owns the state and the menu only ever asks; this is what keeps the icon
+    /// honest when the state changes by hotkey rather than by click.
+    fn sync_tray(&self) {
+        let (enabled, method, tone_style, spell_check) = (
+            self.engine.is_enabled(),
+            self.cfg.method,
+            self.cfg.tone_style,
+            self.cfg.spell_check,
+        );
+        if let Some(tray) = self.tray.lock().unwrap().as_ref() {
+            tray.update(move |i: &mut Indicator| {
+                i.enabled = enabled;
+                i.method = method;
+                i.tone_style = tone_style;
+                i.spell_check = spell_check;
+            });
+        }
+    }
+
+    /// Persist a setting changed from the menu, so it survives a restart.
+    fn persist(&self) {
+        match self.cfg.save() {
+            Ok(path) => log::info!("saved {}", path.display()),
+            Err(e) => log::error!("could not save the config: {e:#}"),
+        }
+    }
+
+    /// Carry out a menu request. Returns true when the daemon should stop.
+    fn handle_cmd(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::SetEnabled(on) => {
+                self.engine.set_enabled(on);
+                log::info!("Vietnamese {}", if on { "on" } else { "off" });
+            }
+            Cmd::SetMethod(m) => {
+                self.cfg.method = m;
+                self.engine.set_config(self.cfg.engine());
+                log::info!("input method: {m:?}");
+                self.persist();
+            }
+            Cmd::SetToneStyle(st) => {
+                self.cfg.tone_style = st;
+                self.engine.set_config(self.cfg.engine());
+                log::info!("tone style: {st:?}");
+                self.persist();
+            }
+            Cmd::SetSpellCheck(on) => {
+                self.cfg.spell_check = on;
+                self.engine.set_config(self.cfg.engine());
+                log::info!("spell check: {on}");
+                self.persist();
+            }
+            Cmd::OpenConfig => {
+                let path = Config::path();
+                if !path.exists() {
+                    self.persist();
+                }
+                if let Err(e) = std::process::Command::new("xdg-open").arg(&path).spawn() {
+                    log::error!("could not open {}: {e}", path.display());
+                }
+            }
+            Cmd::Quit => {
+                log::info!("quitting on request from the indicator");
+                return true;
+            }
+        }
+        self.sync_tray();
+        false
     }
 
     fn pump(&mut self, rx: Receiver<Ev>) -> Result<()> {
         for ev in rx {
             match ev {
                 Ev::Click => self.engine.reset(),
+                Ev::Cmd(cmd) => {
+                    if self.handle_cmd(cmd) {
+                        // Hand the keycodes back before the grabs are dropped, so the
+                        // keymap is left as it was found.
+                        let _ = self.pool.release();
+                        return Ok(());
+                    }
+                }
                 Ev::Key(code, value) => {
                     if let Err(e) = self.on_key(code, value) {
                         // A failed edit must not take the daemon down: the keyboard is
@@ -412,5 +554,6 @@ impl Daemon {
         let on = !self.engine.is_enabled();
         self.engine.set_enabled(on);
         log::info!("Vietnamese {}", if on { "on" } else { "off" });
+        self.sync_tray();
     }
 }

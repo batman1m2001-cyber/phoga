@@ -8,7 +8,6 @@ use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
 
-use crate::devices::VIRTUAL_NAME;
 use crate::keyboard::Keystroke;
 
 /// Linux keycodes run to 255, and `KEY_RESERVED` (0) is not usable.
@@ -19,19 +18,22 @@ pub struct VirtualKeyboard {
 }
 
 impl VirtualKeyboard {
-    /// Create the device, advertising every keycode.
+    /// Create the device under `name`, advertising every keycode.
+    ///
+    /// The name must start with [`crate::devices::OWN_PREFIX`] so that every phoga daemon
+    /// knows to leave it alone.
     ///
     /// Claiming the whole range matters for more than completeness: the X11 backend types
     /// Vietnamese by binding spare keycodes to Vietnamese keysyms, and a keycode the
     /// device never advertised would be dropped by the kernel before X ever saw it.
-    pub fn new() -> Result<Self> {
+    pub fn new(name: &str) -> Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
         for code in 1..=MAX_KEY {
             keys.insert(KeyCode::new(code));
         }
         let dev = VirtualDevice::builder()
             .context("opening /dev/uinput — is the uinput module loaded and writable?")?
-            .name(VIRTUAL_NAME)
+            .name(name)
             .with_keys(&keys)
             .context("declaring keys on the virtual keyboard")?
             .build()

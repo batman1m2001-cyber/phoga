@@ -22,14 +22,22 @@
 //!   level, so the X server never receives it and nothing is typed into any application.
 //! - No window is created and focus is never changed.
 //!
-//! What this does not cover is the last hop, X server to toolkit to text field. Use
-//! `--window` for that, which does take focus, and only when nobody is typing.
+//! What this does not cover is the last hop, X server to toolkit to text field.
+//!
+//! # The window between creating a keyboard and it being grabbed
+//!
+//! The fake keyboard is a real input device the moment it is created, so until the daemon
+//! grabs it, anything typed on it goes straight to the X server and into whoever has
+//! focus. Sleeping and hoping is not good enough — and when it is not enough, the symptom
+//! is both a bogus failure *and* junk text in someone's editor. So the test waits for
+//! proof: the daemon's `/proc/<pid>/fd` must contain the fake keyboard's node before a
+//! single key is sent.
 
 use anyhow::{bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventSummary, EventType, InputEvent, KeyCode};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::ConnectionExt;
@@ -37,11 +45,12 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::config::Config;
 
-/// Must differ from phoga's own output device name, or the daemon would skip it.
-const FAKE_NAME: &str = "phoga selftest keyboard";
+/// The fake keyboard's name. Every daemon ignores it except one started with
+/// `--only-device` naming it, which is how this test gets exclusive use.
+const FAKE_NAME: &str = phoga_input::devices::SELFTEST_NAME;
 
 /// The daemon's output device, which this test intercepts.
-const SINK_NAME: &str = "phoga virtual keyboard";
+const SINK_NAME: &str = phoga_input::devices::SELFTEST_SINK_NAME;
 
 /// Hard limit on the daemon's life. It is restricted to the fake keyboard, so a hang
 /// cannot lock anyone out — but it would still be a stray process holding a uinput device.
@@ -97,9 +106,23 @@ pub fn run(cfg: &Config) -> Result<()> {
     drop(fake);
     std::thread::sleep(Duration::from_millis(300));
     let mut fake = FakeKeyboard::new().context("recreating the fake keyboard")?;
-    std::thread::sleep(Duration::from_millis(1500));
-    let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 0)?;
-    failures += report("replugged", &got, "tiếng");
+    let node = wait_for_node(FAKE_NAME, Duration::from_secs(3))?;
+    // Waiting for the regrab *is* the assertion: before the supervisor existed this
+    // never happened, and the wait would time out rather than quietly type ASCII.
+    let regrabbed = wait_until_grabbed(daemon.id(), &node, Duration::from_secs(5));
+    match regrabbed {
+        Ok(()) => {
+            let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 0)?;
+            failures += report("replugged", &got, "tiếng");
+        }
+        Err(e) => {
+            println!(
+                "  [FAIL] {:<11} the daemon never regrabbed it: {e:#}",
+                "replugged"
+            );
+            failures += 1;
+        }
+    }
 
     daemon.stop();
     println!();
@@ -321,6 +344,49 @@ impl Keymap {
     }
 }
 
+/// Wait for a device with this name to show up in `/dev/input`.
+fn wait_for_node(name: &str, timeout: Duration) -> Result<PathBuf> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(path) = find_device(name) {
+            return Ok(path);
+        }
+        if Instant::now() > deadline {
+            bail!("{name} never appeared in /dev/input");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Wait until the daemon has the device open, which means it has grabbed it.
+///
+/// Reading the daemon's open file descriptors is a direct observation of the thing that
+/// matters, where a sleep is only a guess. It is also what turns the replug case into a
+/// real assertion rather than a hopeful pause.
+fn wait_until_grabbed(pid: u32, path: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if holds_open(pid, path) {
+            // The grab lands with the open, but give the daemon a moment to get back to
+            // reading before the first key is sent.
+            std::thread::sleep(Duration::from_millis(80));
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            bail!("pid {pid} never opened {}", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn holds_open(pid: u32, path: &Path) -> bool {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    dir.flatten()
+        .any(|e| std::fs::read_link(e.path()).is_ok_and(|target| target == path))
+}
+
 /// The `/dev/input` node of a device with this exact name.
 fn find_device(name: &str) -> Option<PathBuf> {
     let dir = std::fs::read_dir("/dev/input").ok()?;
@@ -351,7 +417,18 @@ impl Daemon {
             // cannot take over the keyboard someone is typing on.
             .arg("--only-device")
             .arg(FAKE_NAME)
-            .env("RUST_LOG", "warn")
+            // A second icon appearing in the panel for ten seconds would just be
+            // confusing, and the indicator is not what is under test here.
+            .arg("--no-tray")
+            // Give this daemon's output a name of its own, so the sink cannot grab a
+            // service daemon's virtual keyboard by mistake and swallow the user's typing.
+            .arg("--virtual-name")
+            .arg(SINK_NAME)
+            // Pass the parent's level through so the daemon can be debugged from here.
+            .env(
+                "RUST_LOG",
+                std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into()),
+            )
             .spawn()
             .with_context(|| format!("starting {} run", exe.display()))?;
 
