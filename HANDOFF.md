@@ -21,8 +21,19 @@
 > 650 uses of bound characters → **0** `MappingNotify`. Seeding costs 18 once; each new
 > character costs exactly 1.
 >
-> **Not yet re-verified on the live session:** `phoga selftest` and the service have not
-> been run since the fix. The service is still stopped and disabled. Ask the user first.
+> **Verified on the live session, 2026-11-29.** `phoga selftest` 9/9 on four consecutive
+> runs, ~37 keymap changes per whole run. The service is running and enabled; the user is
+> typing Vietnamese through it. A passive monitor (`phoga keymap-watch`) showed 0-8 keymap
+> changes per 5 s during real typing, against ~150 per 5 s before the fix.
+>
+> **Second line of defence.** `Pool` now meters its own writes: more than 20 in 5 s and it
+> refuses to write for 30 s. No future bug can turn into a keymap storm.
+>
+> **Known, benign:** the log shows occasional `binding for 'x' was overwritten, restoring
+> it`, mostly just after startup or after a keyboard re-plugs. Something (probably GNOME
+> re-applying the layout when a keyboard device appears) resets the scratch keycodes;
+> check-before-use puts each one back once, on first use. Bounded at one write per
+> character. Not yet root-caused — measure before changing it.
 >
 > **Lesson for patching this repo:** never apply an edit by string replacement without
 > asserting the match count. Two bugs in this project's history come from exactly that.

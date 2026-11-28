@@ -38,6 +38,7 @@ That makes it work the same in VS Code, in a terminal, in a game, and on a login
 cargo install --git https://github.com/batman1m2001-cyber/phoga phoga
 phoga install     # writes a udev rule and a systemd user service, then tells you
 phoga doctor      # are the pieces there?
+phoga pool-check  # does the keycode pool leave the keymap alone? (talks to X only)
 phoga selftest    # do they add up?
 systemctl --user enable --now phoga.service
 ```
@@ -209,6 +210,15 @@ There are 134 Vietnamese characters and nowhere near 134 free keycodes — a sto
 keycodes are an LRU cache seeded with the diacritics of the commonest Vietnamese words. A
 character already in the pool costs nothing; one that is not costs a rebind, an X round
 trip and `remap_settle_ms`. In practice the pool converges on what you actually write.
+
+**Changing the keymap is the most expensive thing phoga can do to a desktop**: every
+change makes every application reload its keymap. So the pool never writes in response to
+a notification. It checks a binding with one read-only round trip at the moment of use and
+writes only if that keycode is wrong, and it meters its own writes — more than 20 in five
+seconds and it refuses for thirty, dropping characters rather than flooding the desktop.
+An earlier version that rewrote the pool on every `MappingNotify` ended up rewriting it on
+every keystroke and froze GNOME Shell's input handling outright. `phoga keymap-watch` shows
+the live rate; ordinary typing should read 0.
 
 Startup *reclaims* keycodes a previous phoga left bound, rather than relying on releasing
 them on exit. A daemon that is killed never gets to clean up, and without reclaiming, the

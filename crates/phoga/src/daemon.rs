@@ -253,6 +253,12 @@ impl Daemon {
             toggle: Watcher::new(hotkey),
             tray: Arc::new(Mutex::new(None)),
         };
+        if !daemon
+            .pool
+            .wait_for_device(&cfg.virtual_name, Duration::from_secs(3))
+        {
+            log::warn!("the X server has not picked up the virtual keyboard yet");
+        }
         daemon.pool.establish()?;
         daemon.engine.set_enabled(cfg.enabled_at_start);
         Ok(daemon)

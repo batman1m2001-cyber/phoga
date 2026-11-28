@@ -14,4 +14,4 @@ log = { workspace = true }
 phoga-engine = { workspace = true }
 phoga-input = { workspace = true }
 evdev = "0.13"
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["xinput"] }

@@ -190,6 +190,34 @@ impl Pool {
         Ok(pool)
     }
 
+    /// Wait until the X server has taken in the input device called `name`.
+    ///
+    /// Creating a `uinput` device returns as soon as the kernel has it; the X server
+    /// only learns of it a moment later, through udev. Bindings written in that gap miss
+    /// the new device, which then joins with the stock layout — and since it is the very
+    /// device phoga types on, every seeded character would have to be repaired on first
+    /// use. Returns whether the device showed up in time; not finding it is not fatal,
+    /// because check-before-use repairs whatever was missed.
+    pub fn wait_for_device(&self, name: &str, timeout: Duration) -> bool {
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seen = self
+                .conn
+                .xinput_list_input_devices()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.names.iter().any(|n| n.name == name.as_bytes()));
+            if seen {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Write the starting bindings: the seed characters, once.
     ///
     /// Call this *after* creating the virtual keyboard. A core-protocol keymap change is
