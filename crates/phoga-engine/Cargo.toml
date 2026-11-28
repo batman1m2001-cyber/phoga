@@ -1,0 +1,16 @@
+[package]
+name = "phoga-engine"
+description = "Vietnamese Telex/VNI composition engine: keystrokes in, precomposed Vietnamese out"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[features]
+default = []
+serde = ["dep:serde"]

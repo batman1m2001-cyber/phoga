@@ -1,0 +1,17 @@
+[package]
+name = "phoga-x11"
+description = "X11 keycode pool so phoga can type characters no layout has a key for"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+log = { workspace = true }
+phoga-engine = { workspace = true }
+phoga-input = { workspace = true }
+evdev = "0.13"
+x11rb = "0.14"

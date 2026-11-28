@@ -1,0 +1,412 @@
+//! Vietnamese input engine: keystrokes in, precomposed Vietnamese out.
+//!
+//! The engine holds no I/O and no platform code. It keeps one word of state and answers a
+//! single question on every keystroke: *what edit turns what is on screen into what should
+//! be on screen?* That answer is a [`Transform`] — a number of backspaces and a string to
+//! type — which is all the daemon needs to drive a virtual keyboard.
+//!
+//! ```
+//! use phoga_engine::{Config, Engine};
+//!
+//! let mut e = Engine::new(Config::default());
+//! for c in "tieengs".chars() {
+//!     e.key(c);
+//! }
+//! assert_eq!(e.text(), "tiếng");
+//! ```
+//!
+//! # Why a diff and not a preedit
+//!
+//! IBus-based engines show an underlined "preedit" buffer and ask the application to
+//! commit it. Applications disagree about how to render and when to commit it, which is
+//! where the underline, the dropped characters and the Electron breakage come from. This
+//! engine never asks for a preedit. It reports the edit, the daemon performs it with real
+//! key events, and the application only ever sees finished text.
+//!
+//! The one invariant that makes this safe: every character the engine emits is a single
+//! precomposed code point, so one visible character always costs exactly one backspace.
+//! [`chars::all_non_ascii`] is the closed set of 134 such characters, and a test pins it.
+
+pub mod chars;
+pub mod method;
+pub mod syllable;
+
+pub use method::{Action, Method, Target};
+pub use syllable::Letter;
+
+/// The six Vietnamese tones. The discriminants index the rows in [`chars`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    /// ngang — no mark.
+    #[default]
+    None = 0,
+    /// sắc — rising.
+    Acute = 1,
+    /// huyền — falling.
+    Grave = 2,
+    /// hỏi — asking.
+    Hook = 3,
+    /// ngã — tumbling.
+    Tilde = 4,
+    /// nặng — heavy.
+    Dot = 5,
+}
+
+/// A mark that changes the vowel itself rather than its tone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VMod {
+    #[default]
+    None,
+    /// ă
+    Breve,
+    /// â ê ô
+    Circumflex,
+    /// ơ ư
+    Horn,
+}
+
+/// Which of the two accepted orthographies to use for `oa`, `oe` and `uy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum ToneStyle {
+    /// `hòa`, `thủy`, `qúy` — the mark sits on the first vowel. What Unikey does by
+    /// default, and what most people have typed for twenty years.
+    #[default]
+    Traditional,
+    /// `hoà`, `thuỷ`, `quý` — the mark sits on the last vowel. Unikey calls this
+    /// "đặt dấu thanh kiểu mới".
+    Modern,
+}
+
+/// Engine configuration.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct Config {
+    pub method: Method,
+    pub tone_style: ToneStyle,
+    /// Refuse a diacritic when it would make the word impossible in Vietnamese, and take
+    /// the keystroke literally instead, so `trong` + `f` does not silently become `tròng`
+    /// in the middle of an English word.
+    ///
+    /// Off by default. The check is shape-level, not a dictionary, so it cannot save
+    /// `test` from becoming `tét` — `tét` is a perfectly well-formed syllable. Turning it
+    /// on trades predictability for a little less friction; the toggle hotkey is the
+    /// reliable way to type English.
+    pub spell_check: bool,
+}
+
+/// The edit that turns the text currently on screen into the text that should be there.
+///
+/// Apply it in order: send `backspaces` backspaces, then type `insert`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transform {
+    pub backspaces: usize,
+    pub insert: String,
+}
+
+impl Transform {
+    /// Type one character with no deletion: what a key that the engine does not touch does.
+    pub fn literal(c: char) -> Self {
+        Transform {
+            backspaces: 0,
+            insert: c.to_string(),
+        }
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.backspaces == 0 && self.insert.is_empty()
+    }
+}
+
+/// One word's worth of composition state.
+#[derive(Clone, Debug)]
+pub struct Engine {
+    cfg: Config,
+    letters: Vec<Letter>,
+    tone: Tone,
+    /// What the engine last told the daemon to put on screen. The diff baseline.
+    shown: String,
+    enabled: bool,
+}
+
+impl Engine {
+    pub fn new(cfg: Config) -> Self {
+        Engine {
+            cfg,
+            letters: Vec::with_capacity(16),
+            tone: Tone::None,
+            shown: String::new(),
+            enabled: true,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Replace the configuration. Drops the word in progress, since the new method may
+    /// read the same keystrokes differently.
+    pub fn set_config(&mut self, cfg: Config) {
+        self.cfg = cfg;
+        self.reset();
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Turn Vietnamese composition on or off. Disabling drops the word in progress so the
+    /// next keystroke starts clean.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        self.reset();
+    }
+
+    /// The Vietnamese text of the word in progress.
+    pub fn text(&self) -> &str {
+        &self.shown
+    }
+
+    /// Forget the word in progress without emitting anything. Called on a word break: a
+    /// space, a punctuation mark, an arrow key, a click.
+    pub fn reset(&mut self) {
+        self.letters.clear();
+        self.tone = Tone::None;
+        self.shown.clear();
+    }
+
+    /// Does this key take part in composing a word under the current method?
+    pub fn composes(&self, key: char) -> bool {
+        self.enabled && self.cfg.method.composes(key)
+    }
+
+    /// Feed one composing keystroke and get back the edit to perform.
+    ///
+    /// Only call this for keys where [`Engine::composes`] is true. Anything else is a word
+    /// break: call [`Engine::reset`] and let the key through untouched.
+    pub fn key(&mut self, c: char) -> Transform {
+        if !self.enabled {
+            return Transform::literal(c);
+        }
+        let snapshot = (self.letters.clone(), self.tone);
+        let consumed = match self.cfg.method.action(c) {
+            Some(action) => self.act(action, c),
+            None => false,
+        };
+        if !consumed {
+            self.letters.push(Letter::plain(c));
+        }
+
+        if self.cfg.spell_check
+            && consumed
+            && !syllable::is_possible(&self.letters, self.tone, self.cfg.tone_style)
+        {
+            // The diacritic made the word impossible. Take the keystroke at face value.
+            let (letters, tone) = snapshot;
+            self.letters = letters;
+            self.tone = tone;
+            self.letters.push(Letter::plain(c));
+        }
+        self.flush()
+    }
+
+    /// Handle a backspace.
+    ///
+    /// Returns `None` when there is no word in progress, which means the daemon should let
+    /// the physical backspace reach the application untouched. Otherwise it returns the
+    /// edit that removes one *visible* character — not one keystroke. Backspacing `tiếng`
+    /// gives `tiến`, keeping the tone, because that is what the user sees happening.
+    pub fn backspace(&mut self) -> Option<Transform> {
+        if self.letters.is_empty() {
+            self.reset();
+            return None;
+        }
+        let carries_tone = syllable::tone_index(&self.letters, self.cfg.tone_style);
+        let removed = self.letters.len() - 1;
+        self.letters.pop();
+        if carries_tone == Some(removed) || self.letters.is_empty() {
+            self.tone = Tone::None;
+        }
+        Some(self.flush())
+    }
+
+    /// Re-render and diff against what is on screen.
+    fn flush(&mut self) -> Transform {
+        let next = syllable::render(&self.letters, self.tone, self.cfg.tone_style);
+        let common = self
+            .shown
+            .chars()
+            .zip(next.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let backspaces = self.shown.chars().count() - common;
+        let insert: String = next.chars().skip(common).collect();
+        self.shown = next;
+        Transform { backspaces, insert }
+    }
+
+    /// Carry out an action. Returns true when the keystroke was absorbed by the diacritic
+    /// and should not also appear as a letter.
+    fn act(&mut self, action: Action, key: char) -> bool {
+        match action {
+            Action::Tone(t) => {
+                if self.tone == t {
+                    // Same tone key twice: undo it and take the key literally (`ass` → `as`).
+                    self.tone = Tone::None;
+                    false
+                } else if syllable::tone_index(&self.letters, self.cfg.tone_style).is_some() {
+                    self.tone = t;
+                    true
+                } else {
+                    false
+                }
+            }
+            Action::ClearTone => {
+                if self.tone != Tone::None {
+                    self.tone = Tone::None;
+                    true
+                } else {
+                    false
+                }
+            }
+            Action::Mod(vmod, target) => {
+                // VNI `7` shares the `uo` rule with Telex `w`: both vowels or neither.
+                if vmod == VMod::Horn && target == Target::LastAccepting {
+                    if let Some(done) = self.act_horn_pair() {
+                        return done;
+                    }
+                }
+                match self.find_mod_target(vmod, target) {
+                    Some(i) => self.set_vmod(i, vmod),
+                    None => false,
+                }
+            }
+            Action::DStroke(target) => {
+                let found = match target {
+                    Target::Doubled(_) => self
+                        .letters
+                        .last()
+                        .filter(|l| l.base.eq_ignore_ascii_case(&'d'))
+                        .map(|_| self.letters.len() - 1),
+                    Target::LastAccepting => self
+                        .letters
+                        .iter()
+                        .rposition(|l| l.base.eq_ignore_ascii_case(&'d')),
+                };
+                match found {
+                    Some(i) if self.letters[i].dstroke => {
+                        self.letters[i].dstroke = false;
+                        false
+                    }
+                    Some(i) => {
+                        self.letters[i].dstroke = true;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Action::Horn4W => self.act_w(key),
+        }
+    }
+
+    /// Telex `w`, which has three jobs depending on what it follows.
+    fn act_w(&mut self, key: char) -> bool {
+        let Some(nucleus) = syllable::split(&self.letters).map(|s| s.nucleus) else {
+            // No vowel yet: `w` is itself the vowel `ư`. `tw` → `tư`.
+            let base = if key.is_ascii_uppercase() { 'U' } else { 'u' };
+            self.letters.push(Letter {
+                base,
+                vmod: VMod::Horn,
+                dstroke: false,
+            });
+            return true;
+        };
+
+        if let Some(done) = self.act_horn_pair() {
+            return done;
+        }
+
+        // Otherwise the last `a`, `o` or `u` of the nucleus takes the mark, and its own
+        // identity decides which: a breve for `a`, a horn for `o` and `u`. Picking the
+        // last vowel rather than the last `o`/`u` is what keeps `hoawc` at `hoăc` instead
+        // of turning it into `hoơc`.
+        let found = self.letters[nucleus.clone()]
+            .iter()
+            .rposition(|l| matches!(l.base.to_ascii_lowercase(), 'a' | 'o' | 'u'))
+            .map(|off| nucleus.start + off);
+        match found {
+            Some(i) => {
+                let vmod = if self.letters[i].base.eq_ignore_ascii_case(&'a') {
+                    VMod::Breve
+                } else {
+                    VMod::Horn
+                };
+                self.set_vmod(i, vmod)
+            }
+            None => false,
+        }
+    }
+
+    /// Put the horn on an adjacent `uo` inside the nucleus, or take it off both.
+    ///
+    /// `ươ` is one unit in Vietnamese and is always written with both horns, so a single
+    /// keystroke has to mark both vowels. The pair can sit anywhere in the nucleus —
+    /// `uo` in `nước`, `uoi` in `người`, `uou` in `rượu` — which is why this scans the
+    /// nucleus instead of looking only at the last two letters.
+    ///
+    /// Returns `None` when there is no such pair, leaving the caller to its own rules.
+    fn act_horn_pair(&mut self) -> Option<bool> {
+        let nucleus = syllable::split(&self.letters)?.nucleus;
+        let (a, b) = (nucleus.start..nucleus.end.saturating_sub(1))
+            .find(|&i| {
+                self.letters[i].base.eq_ignore_ascii_case(&'u')
+                    && self.letters[i + 1].base.eq_ignore_ascii_case(&'o')
+            })
+            .map(|i| (i, i + 1))?;
+
+        if self.letters[a].vmod == VMod::Horn && self.letters[b].vmod == VMod::Horn {
+            self.letters[a].vmod = VMod::None;
+            self.letters[b].vmod = VMod::None;
+            return Some(false);
+        }
+        self.letters[a].vmod = VMod::Horn;
+        self.letters[b].vmod = VMod::Horn;
+        Some(true)
+    }
+
+    /// Set a vowel modifier, or clear it when it is already there.
+    ///
+    /// Returns true when the keystroke was absorbed; false means it was a repeat, the
+    /// mark is now gone, and the key should land as a plain letter (`aaa` → `aa`).
+    fn set_vmod(&mut self, i: usize, vmod: VMod) -> bool {
+        if self.letters[i].vmod == vmod {
+            self.letters[i].vmod = VMod::None;
+            false
+        } else {
+            self.letters[i].vmod = vmod;
+            true
+        }
+    }
+
+    fn find_mod_target(&self, vmod: VMod, target: Target) -> Option<usize> {
+        let accepts = |l: &Letter| {
+            l.vmod == vmod || (l.is_vowel() && chars::vowel(l.base, vmod, Tone::None).is_some())
+        };
+        match target {
+            Target::Doubled(k) => {
+                let i = self.letters.len().checked_sub(1)?;
+                let l = &self.letters[i];
+                (l.base.eq_ignore_ascii_case(&k) && accepts(l)).then_some(i)
+            }
+            Target::LastAccepting => self.letters.iter().rposition(accepts),
+        }
+    }
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Engine::new(Config::default())
+    }
+}

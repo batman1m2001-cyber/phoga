@@ -1,0 +1,305 @@
+//! Typing characters that no key on the keyboard produces.
+//!
+//! # The problem
+//!
+//! A `uinput` device sends keycodes, not text. X11 turns a keycode into a character by
+//! looking it up in the keyboard mapping, so a character with no entry in that mapping
+//! simply cannot be typed — and no normal layout has entries for `ế` or `ự`.
+//!
+//! The fix is to put them there. X11 keycodes run from 8 to 255 and a desktop layout
+//! leaves some unused; this module claims the unused ones and binds them to Vietnamese
+//! keysyms, after which typing `ế` is just tapping a key.
+//!
+//! # Why it is a pool and not a table
+//!
+//! There are 134 Vietnamese characters and, on a normal Ubuntu desktop, nowhere near 134
+//! free keycodes — this machine has 18 usable. So the claimed keycodes are a cache: the
+//! characters in it are free to type, and a character that is not gets bound to the
+//! least-recently-used keycode first. [`Pool::stats`] reports the hit rate, and
+//! `phoga doctor` prints it, because that number is the difference between typing that
+//! feels instant and typing that waits on the X server.
+//!
+//! # One keysym per keycode
+//!
+//! Each claimed keycode carries exactly one keysym and phoga never holds Shift while
+//! using it. Binding a lower/upper pair and letting Shift pick between them would halve
+//! the number of keycodes needed, but it relies on the X server classifying a pair of
+//! Vietnamese Unicode keysyms as a cased pair, which is not something to bet correctness
+//! on. Uppercase characters get their own pool entry instead.
+
+use anyhow::{bail, Context, Result};
+use evdev::KeyCode;
+use phoga_input::keyboard::{self, CharResolver, Keystroke};
+use std::collections::HashMap;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{self, ConnectionExt, Keysym};
+use x11rb::rust_connection::RustConnection;
+
+/// X11 keycode `n` is Linux evdev keycode `n - 8`.
+const X_KEYCODE_OFFSET: u8 = 8;
+
+/// Unicode code points map to keysyms by adding this, per the X11 keysym convention.
+const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000;
+
+fn keysym_for(c: char) -> Keysym {
+    UNICODE_KEYSYM_BASE + c as u32
+}
+
+/// Characters to bind at startup, most useful first.
+///
+/// A seed, not a ranking to trust: it holds the diacritics that show up in the commonest
+/// Vietnamese words (`đã`, `được`, `của`, `người`, `một`, `những`) so the first sentence
+/// someone types mostly hits. After that the LRU has the real answer, because it is
+/// watching what this particular person writes.
+const SEED: &str = "đàáạảơưộốếệâấậêôồớứừ";
+
+/// One claimed keycode and whatever character is bound to it.
+struct Slot {
+    x_keycode: u8,
+    bound: Option<char>,
+    /// Monotonic counter: the lowest value is the least recently used slot.
+    last_used: u64,
+}
+
+/// How well the pool is holding up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Characters typed straight from a keycode already bound to them.
+    pub hits: u64,
+    /// Characters that needed a keycode rebound first, costing a round trip to X.
+    pub misses: u64,
+    /// Characters phoga had nowhere to put, and therefore could not type.
+    pub dropped: u64,
+}
+
+impl Stats {
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            return 1.0;
+        }
+        self.hits as f64 / total as f64
+    }
+}
+
+/// A set of X11 keycodes claimed for typing Vietnamese.
+pub struct Pool {
+    conn: RustConnection,
+    slots: Vec<Slot>,
+    /// Character to index in `slots`, kept in step with `Slot::bound`.
+    bound: HashMap<char, usize>,
+    clock: u64,
+    stats: Stats,
+    settle: std::time::Duration,
+}
+
+impl Pool {
+    /// Connect to X, find the unused keycodes and bind the seed characters.
+    ///
+    /// `settle` is how long to wait after rebinding a keycode before using it. Toolkits
+    /// cache the keyboard mapping and refresh it when the server tells them it changed,
+    /// so a character typed in the same instant as the rebind can be read against the old
+    /// mapping and come out wrong. The wait only happens on a miss.
+    pub fn connect(settle: std::time::Duration) -> Result<Self> {
+        let (conn, _screen) = x11rb::connect(None).context("connecting to the X server")?;
+        let mut pool = Pool {
+            conn,
+            slots: Vec::new(),
+            bound: HashMap::new(),
+            clock: 0,
+            stats: Stats::default(),
+            settle,
+        };
+        pool.claim_free_keycodes()?;
+        if pool.slots.is_empty() {
+            bail!("no free X11 keycodes: phoga has nowhere to put Vietnamese characters");
+        }
+        pool.seed()?;
+        Ok(pool)
+    }
+
+    /// Wait until the server has processed everything sent so far.
+    ///
+    /// x11rb has no `sync`, so this does what Xlib's does: issue a request that demands a
+    /// reply and block on it. Any request queued earlier must have been handled by the
+    /// time the reply comes back.
+    fn sync(&self) -> Result<()> {
+        self.conn
+            .get_input_focus()
+            .context("sending a sync request")?
+            .reply()
+            .context("waiting for the X server to catch up")?;
+        Ok(())
+    }
+
+    /// How many keycodes were claimed.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Ask the server which keycodes carry no keysym at all, and take those.
+    ///
+    /// A keycode is only usable if it also fits in a Linux keycode, since phoga types by
+    /// sending one through `uinput`. That rules out X keycode 8, which maps to evdev 0,
+    /// `KEY_RESERVED`.
+    fn claim_free_keycodes(&mut self) -> Result<()> {
+        let setup = self.conn.setup();
+        let (min, max) = (setup.min_keycode, setup.max_keycode);
+        let count = max - min + 1;
+        let map = self
+            .conn
+            .get_keyboard_mapping(min, count)
+            .context("requesting the keyboard mapping")?
+            .reply()
+            .context("reading the keyboard mapping")?;
+
+        let per = map.keysyms_per_keycode as usize;
+        for (i, syms) in map.keysyms.chunks(per).enumerate() {
+            let x_keycode = min + i as u8;
+            let free = syms.iter().all(|&s| s == x11rb::NO_SYMBOL);
+            let fits_evdev = x_keycode > X_KEYCODE_OFFSET;
+            if free && fits_evdev {
+                self.slots.push(Slot {
+                    x_keycode,
+                    bound: None,
+                    last_used: 0,
+                });
+            }
+        }
+        log::info!(
+            "claimed {} free X11 keycodes: {:?}",
+            self.slots.len(),
+            self.slots.iter().map(|s| s.x_keycode).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    fn seed(&mut self) -> Result<()> {
+        for c in SEED.chars().take(self.slots.len()) {
+            self.bind_lru(c)?;
+        }
+        self.sync().context("syncing the seeded keyboard mapping")?;
+        Ok(())
+    }
+
+    /// Bind `c` to the least recently used slot and return that slot's index.
+    fn bind_lru(&mut self, c: char) -> Result<usize> {
+        let idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (s.bound.is_some(), s.last_used))
+            .map(|(i, _)| i)
+            .expect("pool is never empty");
+
+        if let Some(old) = self.slots[idx].bound.take() {
+            self.bound.remove(&old);
+            log::debug!(
+                "evicting {old:?} from keycode {}",
+                self.slots[idx].x_keycode
+            );
+        }
+
+        let keycode = self.slots[idx].x_keycode;
+        self.conn
+            .change_keyboard_mapping(1, keycode, 1, &[keysym_for(c)])
+            .with_context(|| format!("binding {c:?} to X keycode {keycode}"))?;
+
+        self.slots[idx].bound = Some(c);
+        self.bound.insert(c, idx);
+        Ok(idx)
+    }
+
+    /// Re-send every binding.
+    ///
+    /// Call this on a `MappingNotify`: anything that reloads the layout — plugging in a
+    /// keyboard, a desktop settings change, someone running `setxkbmap` — can wipe the
+    /// pool, and the first sign of it would otherwise be Vietnamese silently not typing.
+    pub fn reapply(&mut self) -> Result<()> {
+        for slot in &self.slots {
+            if let Some(c) = slot.bound {
+                self.conn
+                    .change_keyboard_mapping(1, slot.x_keycode, 1, &[keysym_for(c)])
+                    .with_context(|| format!("rebinding {c:?}"))?;
+            }
+        }
+        self.sync()
+            .context("syncing the restored keyboard mapping")?;
+        log::info!("reapplied {} keycode bindings", self.bound.len());
+        Ok(())
+    }
+
+    /// Drain pending X events, reporting whether the mapping changed under us.
+    pub fn mapping_changed(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(Some(event)) = self.conn.poll_for_event() {
+            if let x11rb::protocol::Event::MappingNotify(n) = event {
+                if n.request == xproto::Mapping::KEYBOARD {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Release every claimed keycode, leaving the layout as it was found.
+    pub fn release(&mut self) -> Result<()> {
+        for slot in &self.slots {
+            let _ = self
+                .conn
+                .change_keyboard_mapping(1, slot.x_keycode, 1, &[x11rb::NO_SYMBOL]);
+        }
+        self.sync()
+            .context("syncing the released keyboard mapping")?;
+        self.bound.clear();
+        for slot in &mut self.slots {
+            slot.bound = None;
+        }
+        Ok(())
+    }
+}
+
+impl CharResolver for Pool {
+    fn resolve(&mut self, c: char) -> Option<Keystroke> {
+        if let Some(k) = keyboard::from_char(c) {
+            return Some(k);
+        }
+        self.clock += 1;
+
+        let idx = match self.bound.get(&c) {
+            Some(&i) => {
+                self.stats.hits += 1;
+                i
+            }
+            None => {
+                self.stats.misses += 1;
+                match self.bind_lru(c) {
+                    Ok(i) => {
+                        // The rebind must be in effect, and visible to the application,
+                        // before the key event arrives by the entirely separate path
+                        // through the kernel.
+                        let _ = self.sync();
+                        std::thread::sleep(self.settle);
+                        i
+                    }
+                    Err(e) => {
+                        log::error!("cannot type {c:?}: {e:#}");
+                        self.stats.dropped += 1;
+                        return None;
+                    }
+                }
+            }
+        };
+
+        self.slots[idx].last_used = self.clock;
+        let evdev_code = self.slots[idx].x_keycode - X_KEYCODE_OFFSET;
+        Some(Keystroke {
+            code: KeyCode::new(evdev_code as u16),
+            shift: false,
+        })
+    }
+}

@@ -1,0 +1,166 @@
+# phoga
+
+**phở gà** — a Vietnamese input method for Linux that types real keystrokes instead of a preedit.
+
+```
+$ phoga doctor
+  [ ok ] session        x11
+  [ ok ] uinput         /dev/uinput is writable
+  [ ok ] keyboards      1 found
+  [warn] keycode pool   18 free X11 keycodes for 134 Vietnamese characters
+  [ ok ] engine         Telex / Traditional
+```
+
+## Why
+
+Every IBus-based Vietnamese engine works the same way: it holds the letters you have typed
+in a *preedit* buffer, asks the application to display them underlined, and commits them
+when the word ends. Three things fall out of that design, and they are the reason this
+repository exists:
+
+| Symptom | Cause |
+| --- | --- |
+| Dropped characters when typing fast | The preedit is updated over asynchronous D-Bus while you keep typing |
+| An underline under every word | The preedit is *supposed* to be drawn that way; the application decides how |
+| Vietnamese does not work in VS Code | Electron handles preedit and surrounding-text differently from GTK |
+
+phoga has no preedit. It grabs the keyboard, works out what should be on screen, and types
+it with ordinary key events through a virtual keyboard. Applications see hardware
+keystrokes and nothing else — no input-method protocol, nothing to render, nothing to get
+wrong. Type `tieengs` and the screen goes `t`, `ti`, `tie`, `tiê`, `tiên`, `tiêng`,
+`tiếng`, each step a real edit.
+
+That makes it work the same in VS Code, in a terminal, in a game, and on a login screen.
+
+## Install
+
+```sh
+cargo install --git https://github.com/batman1m2001-cyber/phoga phoga
+phoga install     # writes a udev rule and a systemd user service, then tells you
+phoga doctor      # check it before trusting it
+systemctl --user enable --now phoga.service
+```
+
+`phoga install` does not use `sudo` itself. It stages the udev rule and prints the three
+root commands for you to read and run, because granting a group access to `/dev/uinput`
+means granting it the ability to synthesise keystrokes.
+
+If IBus is running, switch its engine to English — otherwise both will try to compose.
+
+## Typing
+
+Telex by default, VNI if you ask:
+
+| | Telex | VNI |
+| --- | --- | --- |
+| tones | `s f r x j`, `z` to clear | `1 2 3 4 5`, `0` to clear |
+| `â ê ô` | `aa ee oo` | `6` |
+| `ă` | `aw` | `8` |
+| `ơ ư` | `ow uw`, bare `w` for `ư` | `7` |
+| `đ` | `dd` | `9` |
+
+Press a diacritic key twice to escape it: `ass` is `as`, `aaa` is `aa`.
+
+`Ctrl`+`Shift` turns Vietnamese on and off. It fires only when you press and release those
+two by themselves, so it stays out of the way of every `Ctrl`+`Shift`+*key* shortcut you
+already have.
+
+## Configuration
+
+`~/.config/phoga/config.toml`. Write the defaults out with `phoga config --write`.
+
+```toml
+method = "telex"            # telex | vni | both
+tone_style = "traditional"  # hòa, thủy  |  "modern" → hoà, thuỷ
+spell_check = false
+toggle = "ctrl+shift"
+enabled_at_start = true
+remap_settle_ms = 10
+ignore_devices = []         # evdev name substrings to leave alone
+```
+
+`tone_style` is the one setting worth knowing about. Both spellings are accepted
+Vietnamese; `traditional` puts the mark on the first vowel of `oa`, `oe` and `uy`, which is
+what Unikey does out of the box and what most people have typed for twenty years.
+
+## How it works
+
+```
+   real keyboard
+        │  EVIOCGRAB — exclusive, nothing else sees these
+        ▼
+   ┌─────────────────────────────────────────┐
+   │ phoga-input    read keys, track modifiers│
+   │ phoga-engine   letters + tone → Transform│  "3 backspaces, then ếng"
+   │ phoga-x11      char → a spare keycode    │
+   └─────────────────────────────────────────┘
+        │  uinput — a virtual keyboard
+        ▼
+   X11 → GTK / Qt / Electron / tty / games
+```
+
+Four crates, and the interesting parts are in their module documentation:
+
+- **`phoga-engine`** — pure logic, no I/O. Keystrokes in, a `Transform` out: a count of
+  backspaces and a string to type. Every character it emits is a single precomposed code
+  point, which is what makes "one character costs one backspace" true and the whole
+  design safe.
+- **`phoga-input`** — grabbing keyboards, the virtual keyboard, the US layout both ways.
+- **`phoga-x11`** — the part that needs explaining; see below.
+- **`phoga`** — config, the event loop, `doctor`, `install`.
+
+### Tone placement
+
+The part that decides whether an input method feels right. In priority order: a vowel
+carrying a modifier wins (`tiếng`, `buồn`, and `rượu` where `ươ` puts it on the `ơ`); then
+a single-vowel nucleus; then, with a final consonant, the last vowel (`hoáng`, `nguyễn`);
+then, without one, the second-to-last (`khoái`, `khuỷu`).
+
+Two consonant clusters make this subtle. In `qu-` the `u` and in `gi-` the `i` belong to
+the onset, not the nucleus, so the tone goes on the vowel after them: `quá` and `giá`, not
+`qúa` and `gía`. Getting that wrong is the classic giveaway of a broken Vietnamese IME, so
+it has its own tests.
+
+### Typing characters that have no key
+
+A `uinput` device sends keycodes, and X11 turns a keycode into a character by looking it up
+in the keyboard mapping. No layout has an entry for `ế`, so phoga adds one: it finds the
+keycodes the current layout leaves unused and binds them to Vietnamese keysyms.
+
+There are 134 Vietnamese characters and nowhere near 134 free keycodes — a stock Ubuntu
+22.04 desktop has **18** usable, which `phoga doctor` will tell you. So the claimed
+keycodes are an LRU cache seeded with the diacritics of the commonest Vietnamese words. A
+character already in the pool costs nothing; one that is not costs a rebind, an X round
+trip and `remap_settle_ms`. In practice the pool converges on what you actually write.
+
+## Known limits
+
+Read this part. It is the honest list.
+
+- **X11 only.** Capture and injection are display-server agnostic, but binding a character
+  to a keycode is not. Wayland needs a different backend (`virtual-keyboard-v1` with a
+  generated keymap) and does not have one yet.
+- **The keycode pool is small.** 18 slots on a normal desktop. Misses are correct, just
+  slower. If a rarely used character ever comes out wrong, raise `remap_settle_ms`:
+  toolkits cache the keyboard mapping and a rebind takes a moment to propagate.
+- **Grabbing is exclusive and total.** Once phoga runs, *every* key you press is re-emitted
+  by it, including ones it has no interest in. If it is killed, the kernel releases the
+  grab when the process's file descriptors close, so your keyboard cannot be left dead —
+  but a hang would be felt immediately, which is why the service has a short
+  `TimeoutStopSec`.
+- **Telex eats some English words.** `down` becomes `dơn`, because that is what Telex
+  means. `spell_check` rejects diacritics that would make a word impossible in Vietnamese,
+  but it is a shape check and not a dictionary, so it cannot save `test` from `tét` — that
+  is a well-formed syllable. Use the toggle.
+- **No tray icon, no on-screen indicator.** The daemon logs its state and that is all.
+- **Not tested with a second keyboard layout.** phoga reads keycodes as US QWERTY.
+
+## Status
+
+Early. The engine is covered by 36 tests including every tone-placement rule above; the
+daemon has been built and `doctor`-checked but has far less mileage on it than Unikey or
+ibus-bamboo have. Bug reports with the output of `phoga doctor` are the useful kind.
+
+## License
+
+MIT or Apache-2.0, at your option.

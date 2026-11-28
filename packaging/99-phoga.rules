@@ -1,0 +1,12 @@
+# phoga needs to write to /dev/uinput to type, and to read /dev/input/event* to see what
+# was typed. Both are granted to the `input` group here rather than to a user, so the
+# daemon never needs root.
+#
+# Install:
+#   sudo install -m 0644 packaging/99-phoga.rules /etc/udev/rules.d/99-phoga.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# Granting a group write access to /dev/uinput lets it synthesise keystrokes for any
+# application on the session. Read that sentence again before adding users to `input`.
+KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="input", GROUP="input", MODE="0640"

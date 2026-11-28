@@ -1,0 +1,19 @@
+# Install to ~/.config/systemd/user/phoga.service, or let `phoga install` do it.
+[Unit]
+Description=phoga Vietnamese input method
+Documentation=https://github.com/batman1m2001-cyber/phoga
+# The keycode pool lives in the X server, so there is nothing to do before it exists.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/phoga run
+Restart=on-failure
+RestartSec=2
+# A stuck daemon holds an exclusive grab on every keyboard, so fail fast and let systemd
+# restart it rather than sitting there eating keystrokes.
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target

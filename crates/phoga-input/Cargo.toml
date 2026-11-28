@@ -1,0 +1,14 @@
+[package]
+name = "phoga-input"
+description = "evdev keyboard capture and uinput injection for phoga"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+log = { workspace = true }
+evdev = "0.13"

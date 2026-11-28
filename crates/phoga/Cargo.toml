@@ -1,0 +1,28 @@
+[package]
+name = "phoga"
+description = "phở gà — a Vietnamese input method for Linux that types real keys instead of a preedit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["vietnamese", "input-method", "telex", "vni", "evdev"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "phoga"
+path = "src/main.rs"
+
+[dependencies]
+phoga-engine = { workspace = true, features = ["serde"] }
+phoga-input = { workspace = true }
+phoga-x11 = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+evdev = "0.13"
+clap = { version = "4", features = ["derive"] }
+toml = "0.9"
+env_logger = "0.11"
