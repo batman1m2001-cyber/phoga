@@ -61,6 +61,11 @@ enum Command {
     Selftest,
     /// Count the keymap changes the keycode pool causes. Touches no input device.
     PoolCheck,
+    /// Print how many keymap changes the desktop sees each second. Passive.
+    KeymapWatch {
+        #[arg(default_value_t = 30)]
+        seconds: u64,
+    },
     /// Print the effective configuration, or write it to disk.
     Config {
         /// Write the current values to the config file.
@@ -117,6 +122,7 @@ fn main() -> Result<()> {
         Command::Install => install::run(),
         Command::Selftest => selftest::run(&cfg),
         Command::PoolCheck => poolcheck::run(),
+        Command::KeymapWatch { seconds } => poolcheck::watch(seconds),
         Command::Config { write } => {
             if write {
                 let path = cfg.save()?;

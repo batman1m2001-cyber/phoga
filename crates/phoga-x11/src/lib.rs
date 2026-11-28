@@ -31,7 +31,8 @@ use anyhow::{bail, Context, Result};
 use evdev::KeyCode;
 use phoga_engine::chars;
 use phoga_input::keyboard::{self, CharResolver, Keystroke};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, Keysym};
 use x11rb::rust_connection::RustConnection;
@@ -145,7 +146,20 @@ pub struct Pool {
     clock: u64,
     stats: Stats,
     settle: std::time::Duration,
+    /// When recent keymap writes happened, for the circuit breaker.
+    recent_writes: VecDeque<Instant>,
+    /// Set while the breaker is open: no keymap writes until this time.
+    tripped_until: Option<Instant>,
 }
+
+/// The most keymap writes allowed in [`WRITE_WINDOW`] during normal operation.
+///
+/// A person typing Vietnamese needs a new binding perhaps once a second at the very
+/// worst. Twenty in five seconds is far beyond that and far below what hurts a desktop.
+const WRITE_BUDGET: usize = 20;
+const WRITE_WINDOW: Duration = Duration::from_secs(5);
+/// How long the breaker stays open once tripped.
+const COOL_DOWN: Duration = Duration::from_secs(30);
 
 impl Pool {
     /// Connect to X and work out which keycodes are available. Writes nothing.
@@ -166,6 +180,8 @@ impl Pool {
             clock: 0,
             stats: Stats::default(),
             settle,
+            recent_writes: VecDeque::new(),
+            tripped_until: None,
         };
         pool.claim_free_keycodes()?;
         if pool.slots.is_empty() {
@@ -292,6 +308,48 @@ impl Pool {
         Ok(idx)
     }
 
+    /// May a keymap write go ahead right now?
+    ///
+    /// The circuit breaker. A storm of keymap changes freezes the whole desktop — it has
+    /// happened — and no bug in phoga, present or future, should be able to do that
+    /// again. So writes are metered: past the budget, phoga stops writing for a while and
+    /// drops the characters it cannot type. Losing a few diacritics is a nuisance; a
+    /// desktop that ignores the keyboard and mouse is not recoverable without a second
+    /// machine.
+    fn write_allowed(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(until) = self.tripped_until {
+            if now < until {
+                return false;
+            }
+            self.tripped_until = None;
+            self.recent_writes.clear();
+            log::warn!("keymap write breaker closed again");
+        }
+        while self
+            .recent_writes
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > WRITE_WINDOW)
+        {
+            self.recent_writes.pop_front();
+        }
+        if self.recent_writes.len() >= WRITE_BUDGET {
+            self.tripped_until = Some(now + COOL_DOWN);
+            log::error!(
+                "more than {WRITE_BUDGET} keymap writes in {WRITE_WINDOW:?}: refusing to \
+                 write for {COOL_DOWN:?} to protect the desktop. This is a bug in phoga."
+            );
+            return false;
+        }
+        self.recent_writes.push_back(now);
+        true
+    }
+
+    /// Has the breaker tripped at any point? For `pool-check` and the logs.
+    pub fn breaker_open(&self) -> bool {
+        self.tripped_until.is_some()
+    }
+
     /// Send one binding to the server. The only place a keymap change is issued, apart
     /// from [`Pool::release`].
     fn write(&self, idx: usize, c: char) -> Result<()> {
@@ -358,6 +416,10 @@ impl CharResolver for Pool {
                 if self.intact(i, c) {
                     self.stats.hits += 1;
                 } else {
+                    if !self.write_allowed() {
+                        self.stats.dropped += 1;
+                        return None;
+                    }
                     self.stats.repairs += 1;
                     log::info!("binding for {c:?} was overwritten, restoring it");
                     if let Err(e) = self.write(i, c) {
@@ -370,6 +432,10 @@ impl CharResolver for Pool {
                 i
             }
             None => {
+                if !self.write_allowed() {
+                    self.stats.dropped += 1;
+                    return None;
+                }
                 self.stats.misses += 1;
                 match self.bind_lru(c) {
                     Ok(i) => {

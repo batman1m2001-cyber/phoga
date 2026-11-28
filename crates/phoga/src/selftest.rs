@@ -63,13 +63,21 @@ pub fn run(cfg: &Config) -> Result<()> {
     println!("  Your keyboards are not touched and focus is not changed.\n");
 
     let mut fake = FakeKeyboard::new()?;
-    std::thread::sleep(Duration::from_millis(400));
+    let node = wait_for_node(FAKE_NAME, Duration::from_secs(3))?;
 
     let mut daemon = Daemon::start()?;
     let mut sink =
         Sink::open(Duration::from_secs(5)).context("intercepting the daemon's virtual keyboard")?;
     let keymap = Keymap::connect()?;
-    println!("  daemon pid {}, output intercepted\n", daemon.id());
+
+    // Nothing may be typed until the daemon holds the fake keyboard, or the keystrokes
+    // reach the X server and land in whatever window has focus.
+    wait_until_grabbed(daemon.id(), &node, Duration::from_secs(5))?;
+    let taps = warm_up(&mut fake, &mut sink, &keymap)?;
+    println!(
+        "  daemon pid {}, keyboard grabbed, output intercepted, pipe live after {taps} tap(s)\n",
+        daemon.id()
+    );
 
     let cases: &[(&str, &str)] = match cfg.method {
         phoga_engine::Method::Vni => &[("tie6ng1", "tiếng"), ("d9ai5", "đại")],
@@ -112,6 +120,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     let regrabbed = wait_until_grabbed(daemon.id(), &node, Duration::from_secs(5));
     match regrabbed {
         Ok(()) => {
+            warm_up(&mut fake, &mut sink, &keymap)?;
             let got = run_case(&mut fake, &mut sink, &keymap, "tieengs", 0)?;
             failures += report("replugged", &got, "tiếng");
         }
@@ -142,6 +151,27 @@ fn report(label: &str, got: &str, want: &str) -> usize {
         println!("  [FAIL] {label:<11} → {got:?}, expected {want:?}");
         1
     }
+}
+
+/// Tap the space bar until one makes it all the way through the daemon.
+///
+/// Holding the device open is not quite the same as being ready to read it. Rather than
+/// guess at a delay, send a key that changes nothing — space only resets the word
+/// buffer — until it is seen coming out the other end, and report how many it took.
+fn warm_up(fake: &mut FakeKeyboard, sink: &mut Sink, keymap: &Keymap) -> Result<usize> {
+    for attempt in 1..=20 {
+        sink.reset();
+        fake.tap(phoga_input::Keystroke {
+            code: KeyCode::KEY_SPACE,
+            shift: false,
+        })?;
+        std::thread::sleep(Duration::from_millis(60));
+        sink.drain(keymap)?;
+        if sink.presses > 0 {
+            return Ok(attempt);
+        }
+    }
+    bail!("no key made it through the daemon in 20 attempts")
 }
 
 /// Type `keys`, then `backspaces` backspaces, and return the text the daemon produced.
@@ -236,6 +266,8 @@ struct Sink {
     device: Device,
     screen: String,
     shift: bool,
+    /// Key presses seen since the last reset, of any kind.
+    presses: usize,
 }
 
 impl Sink {
@@ -258,6 +290,7 @@ impl Sink {
                     device,
                     screen: String::new(),
                     shift: false,
+                    presses: 0,
                 });
             }
             if Instant::now() > deadline {
@@ -270,6 +303,7 @@ impl Sink {
     fn reset(&mut self) {
         self.screen.clear();
         self.shift = false;
+        self.presses = 0;
     }
 
     fn screen(&self) -> &str {
@@ -287,6 +321,9 @@ impl Sink {
             let EventSummary::Key(_, code, value) = ev.destructure() else {
                 continue;
             };
+            if value == 1 {
+                self.presses += 1;
+            }
             match code {
                 KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT => self.shift = value != 0,
                 KeyCode::KEY_BACKSPACE if value == 1 => {

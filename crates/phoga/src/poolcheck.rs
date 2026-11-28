@@ -81,6 +81,22 @@ pub fn run() -> Result<()> {
     let again = counter.take()?;
     println!("  150 more uses of those     : {again:>4} MappingNotify   <- must be 0");
 
+    // The circuit breaker: ask for far more new bindings than any typist could need and
+    // check that the pool refuses instead of flooding the desktop.
+    let mut refused = 0;
+    for c in phoga_engine::chars::all_non_ascii().into_iter().take(60) {
+        if pool.resolve(c).is_none() {
+            refused += 1;
+        }
+    }
+    let flood = counter.take()?;
+    println!(
+        "  60 new chars at once       : {flood:>4} MappingNotify, {refused} refused by the breaker"
+    );
+    if !pool.breaker_open() || flood > 25 {
+        bail!("the circuit breaker did not stop a write flood");
+    }
+
     let stats = pool.stats();
     pool.release()?;
     println!(
@@ -96,5 +112,22 @@ pub fn run() -> Result<()> {
         bail!("the pool changes the keymap during ordinary use");
     }
     println!("\nOrdinary typing causes no keymap changes.");
+    Ok(())
+}
+
+/// `phoga keymap-watch`: print how many keymap changes the desktop sees each second.
+///
+/// Purely passive. Run it next to a daemon to see whether typing disturbs the keymap.
+pub fn watch(seconds: u64) -> Result<()> {
+    let counter = Counter::new()?;
+    counter.take()?;
+    let mut total = 0;
+    for s in 1..=seconds {
+        std::thread::sleep(Duration::from_millis(850));
+        let n = counter.take()?;
+        total += n;
+        println!("t={s:>3}s  {n:>4} MappingNotify");
+    }
+    println!("total {total} in {seconds}s");
     Ok(())
 }
