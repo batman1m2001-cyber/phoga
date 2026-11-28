@@ -29,8 +29,9 @@
 
 use anyhow::{bail, Context, Result};
 use evdev::KeyCode;
+use phoga_engine::chars;
 use phoga_input::keyboard::{self, CharResolver, Keystroke};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, ConnectionExt, Keysym};
 use x11rb::rust_connection::RustConnection;
@@ -52,6 +53,39 @@ fn keysym_for(c: char) -> Keysym {
 /// someone types mostly hits. After that the LRU has the real answer, because it is
 /// watching what this particular person writes.
 const SEED: &str = "đàáạảơưộốếệâấậêôồớứừ";
+
+/// Whether a keycode is available to phoga, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Claim {
+    /// No keysym at all: free for the taking.
+    Empty,
+    /// Bound to a Vietnamese character by an earlier phoga, and safe to take back.
+    Ours,
+    /// Part of the real layout. Leave it alone.
+    InUse,
+}
+
+/// Decide whether a keycode's keysyms mean it is available.
+///
+/// A keycode counts as a leftover of phoga's own only if *every* non-empty level holds the
+/// same keysym and that keysym is one phoga itself writes. Both halves matter: phoga always
+/// writes exactly one keysym, which the server replicates across levels, so a keycode with
+/// genuinely different symbols at different levels belongs to a real layout — conceivably a
+/// Vietnamese one — and overwriting it would break someone's keys.
+fn classify(syms: &[Keysym], ours: &HashSet<Keysym>) -> Claim {
+    let mut distinct = syms.iter().copied().filter(|s| *s != x11rb::NO_SYMBOL);
+    let Some(first) = distinct.next() else {
+        return Claim::Empty;
+    };
+    if distinct.any(|s| s != first) {
+        return Claim::InUse;
+    }
+    if ours.contains(&first) {
+        Claim::Ours
+    } else {
+        Claim::InUse
+    }
+}
 
 /// One claimed keycode and whatever character is bound to it.
 struct Slot {
@@ -141,7 +175,17 @@ impl Pool {
         self.stats
     }
 
-    /// Ask the server which keycodes carry no keysym at all, and take those.
+    /// Find the keycodes phoga may use, and take them.
+    ///
+    /// Two kinds qualify. The obvious one is a keycode the layout leaves empty. The other
+    /// is a keycode still holding a binding from an *earlier* phoga: a daemon that was
+    /// killed or crashed never got to hand its keycodes back, and without this they would
+    /// look occupied forever. The first restart after a crash would find nothing free and
+    /// refuse to start — and with `Restart=on-failure` in front of it, refuse forever.
+    ///
+    /// Reclaiming on startup rather than releasing on exit is the version that survives
+    /// `SIGKILL`, a panic and a power cut, and it is idempotent: starting twice in a row
+    /// claims the same keycodes.
     ///
     /// A keycode is only usable if it also fits in a Linux keycode, since phoga types by
     /// sending one through `uinput`. That rules out X keycode 8, which maps to evdev 0,
@@ -157,21 +201,33 @@ impl Pool {
             .reply()
             .context("reading the keyboard mapping")?;
 
-        let per = map.keysyms_per_keycode as usize;
+        let ours: HashSet<Keysym> = chars::all_non_ascii().into_iter().map(keysym_for).collect();
+        let per = map.keysyms_per_keycode.max(1) as usize;
+        let mut reclaimed = Vec::new();
         for (i, syms) in map.keysyms.chunks(per).enumerate() {
             let x_keycode = min + i as u8;
-            let free = syms.iter().all(|&s| s == x11rb::NO_SYMBOL);
-            let fits_evdev = x_keycode > X_KEYCODE_OFFSET;
-            if free && fits_evdev {
-                self.slots.push(Slot {
-                    x_keycode,
-                    bound: None,
-                    last_used: 0,
-                });
+            if x_keycode <= X_KEYCODE_OFFSET {
+                continue;
             }
+            match classify(syms, &ours) {
+                Claim::Empty => {}
+                Claim::Ours => reclaimed.push(x_keycode),
+                Claim::InUse => continue,
+            }
+            self.slots.push(Slot {
+                x_keycode,
+                bound: None,
+                last_used: 0,
+            });
+        }
+        if !reclaimed.is_empty() {
+            log::warn!(
+                "reclaimed {} keycode(s) left behind by an earlier phoga: {reclaimed:?}",
+                reclaimed.len()
+            );
         }
         log::info!(
-            "claimed {} free X11 keycodes: {:?}",
+            "claimed {} X11 keycodes: {:?}",
             self.slots.len(),
             self.slots.iter().map(|s| s.x_keycode).collect::<Vec<_>>()
         );
@@ -301,5 +357,55 @@ impl CharResolver for Pool {
             code: KeyCode::new(evdev_code as u16),
             shift: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ours() -> HashSet<Keysym> {
+        chars::all_non_ascii().into_iter().map(keysym_for).collect()
+    }
+
+    const NONE: Keysym = x11rb::NO_SYMBOL;
+
+    #[test]
+    fn empty_keycodes_are_free() {
+        assert_eq!(classify(&[NONE, NONE, NONE, NONE], &ours()), Claim::Empty);
+        assert_eq!(classify(&[], &ours()), Claim::Empty);
+    }
+
+    #[test]
+    fn reclaims_a_keycode_an_earlier_phoga_left_bound() {
+        // Exactly the shape the X server reports back after phoga binds one keysym: the
+        // single symbol replicated across levels. This is the case that was bricking
+        // restarts after any abnormal exit.
+        let d = keysym_for('\u{111}');
+        assert_eq!(classify(&[d, NONE, d], &ours()), Claim::Ours);
+        assert_eq!(classify(&[keysym_for('\u{1ebf}')], &ours()), Claim::Ours);
+    }
+
+    #[test]
+    fn leaves_the_real_layout_alone() {
+        let a = 0x0061; // XK_a
+        let shift_a = 0x0041; // XK_A
+        assert_eq!(classify(&[a, shift_a], &ours()), Claim::InUse);
+        assert_eq!(classify(&[a, NONE, a], &ours()), Claim::InUse);
+    }
+
+    #[test]
+    fn leaves_a_multi_level_vietnamese_layout_alone() {
+        // Someone running a real Vietnamese XKB layout has distinct symbols per level.
+        // Those keys are theirs, not ours, even though the symbols are Vietnamese.
+        let lower = keysym_for('\u{1ebf}');
+        let upper = keysym_for('\u{1ebe}');
+        assert_eq!(classify(&[lower, upper], &ours()), Claim::InUse);
+    }
+
+    #[test]
+    fn unicode_keysyms_follow_the_x11_convention() {
+        assert_eq!(keysym_for('\u{111}'), 0x0100_0111);
+        assert_eq!(keysym_for('\u{1ebf}'), 0x0100_1ebf);
     }
 }

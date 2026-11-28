@@ -8,6 +8,7 @@ mod daemon;
 mod doctor;
 mod hotkey;
 mod install;
+mod selftest;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -42,6 +43,8 @@ enum Command {
     Doctor,
     /// Write the udev rule and the systemd user service.
     Install,
+    /// Type into a fake keyboard and check what arrives in a real window.
+    Selftest,
     /// Print the effective configuration, or write it to disk.
     Config {
         /// Write the current values to the config file.
@@ -87,6 +90,7 @@ fn main() -> Result<()> {
         Command::Run => daemon::Daemon::new(&cfg)?.run(&cfg),
         Command::Doctor => doctor::run(&cfg),
         Command::Install => install::run(),
+        Command::Selftest => selftest::run(&cfg),
         Command::Config { write } => {
             if write {
                 let path = cfg.save()?;

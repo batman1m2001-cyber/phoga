@@ -329,6 +329,7 @@ dependencies = [
  "phoga-x11",
  "serde",
  "toml",
+ "x11rb",
 ]
 
 [[package]]

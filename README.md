@@ -37,7 +37,8 @@ That makes it work the same in VS Code, in a terminal, in a game, and on a login
 ```sh
 cargo install --git https://github.com/batman1m2001-cyber/phoga phoga
 phoga install     # writes a udev rule and a systemd user service, then tells you
-phoga doctor      # check it before trusting it
+phoga doctor      # are the pieces there?
+phoga selftest    # do they add up?
 systemctl --user enable --now phoga.service
 ```
 
@@ -46,6 +47,20 @@ root commands for you to read and run, because granting a group access to `/dev/
 means granting it the ability to synthesise keystrokes.
 
 If IBus is running, switch its engine to English — otherwise both will try to compose.
+
+`phoga selftest` is the one worth running. `doctor` checks that the pieces are present;
+`selftest` builds a fake keyboard for the daemon to grab, opens an X window to stand in for
+an application, types into the fake keyboard and reads what actually arrived. It covers the
+grab, the engine, the keycode pool and the backspaces in one go:
+
+```
+  [ ok ] tieengs    → tiếng
+  [ ok ] nuowcs     → nước
+  [ ok ] quas       → quá
+  [ ok ] +backspace → tiến
+
+Vietnamese typing works end to end.
+```
 
 ## Typing
 
@@ -133,6 +148,13 @@ keycodes are an LRU cache seeded with the diacritics of the commonest Vietnamese
 character already in the pool costs nothing; one that is not costs a rebind, an X round
 trip and `remap_settle_ms`. In practice the pool converges on what you actually write.
 
+Startup *reclaims* keycodes a previous phoga left bound, rather than relying on releasing
+them on exit. A daemon that is killed never gets to clean up, and without reclaiming, the
+next start would find nothing free and refuse to run — with `Restart=on-failure` in front
+of it, refuse forever. Reclaiming survives `SIGKILL`, a panic and a power cut. A keycode
+only counts as phoga's if every level holds the same keysym and it is one phoga writes, so
+a real Vietnamese XKB layout is left alone.
+
 ## Known limits
 
 Read this part. It is the honest list.
@@ -148,6 +170,8 @@ Read this part. It is the honest list.
   grab when the process's file descriptors close, so your keyboard cannot be left dead —
   but a hang would be felt immediately, which is why the service has a short
   `TimeoutStopSec`.
+- **Keyboards are enumerated once, at startup.** Plug in a keyboard while phoga is running
+  and it will not be grabbed until the daemon restarts.
 - **Telex eats some English words.** `down` becomes `dơn`, because that is what Telex
   means. `spell_check` rejects diacritics that would make a word impossible in Vietnamese,
   but it is a shape check and not a dictionary, so it cannot save `test` from `tét` — that
@@ -157,9 +181,10 @@ Read this part. It is the honest list.
 
 ## Status
 
-Early. The engine is covered by 36 tests including every tone-placement rule above; the
-daemon has been built and `doctor`-checked but has far less mileage on it than Unikey or
-ibus-bamboo have. Bug reports with the output of `phoga doctor` are the useful kind.
+Early, but it works: 41 tests, and `phoga selftest` passes end to end on Ubuntu 22.04 /
+X11 / GNOME 42, typing through a real X server into a real window. It has far less mileage
+on it than Unikey or ibus-bamboo have. Bug reports with the output of `phoga doctor` and
+`phoga selftest` are the useful kind.
 
 ## License
 
