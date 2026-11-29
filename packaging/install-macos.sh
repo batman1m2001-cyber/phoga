@@ -27,9 +27,11 @@ cat <<MSG
 
 phoga is installed at $DEST/phoga.
 
-One step is left, and only you can do it: macOS will ask whether phoga may control the
-computer. Open System Settings → Privacy & Security → Accessibility and switch phoga on.
-It starts typing Vietnamese as soon as you do.
+One step is left, and only you can do it. macOS has just opened System Settings →
+Privacy & Security → Accessibility: switch phoga on there. That is the only permission
+phoga needs, and it starts typing Vietnamese as soon as it has it.
+
+A V appears in the menu bar (E when Vietnamese is off). Click it for the settings.
 
   Control+Shift   turn Vietnamese on and off
   Esc             give back the raw keys of the word just typed

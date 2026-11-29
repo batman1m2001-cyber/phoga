@@ -2,9 +2,12 @@
 
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
+use core_foundation::date::CFAbsoluteTimeGetCurrent;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::mach_port::CFMachPortRef;
-use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_foundation::runloop::{
+    kCFRunLoopCommonModes, CFRunLoop, CFRunLoopTimer, CFRunLoopTimerContext, CFRunLoopTimerRef,
+};
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -12,10 +15,16 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use foreign_types::ForeignType;
-use phoga_engine::{Config, Key, Method, Outcome, Session, ToneStyle, Transform};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use phoga_engine::{Key, Method, Outcome, Session, ToneStyle, Transform};
 use std::cell::{Cell, RefCell};
-use std::os::raw::c_ulong;
+use std::os::raw::{c_ulong, c_void};
 use std::rc::Rc;
+use tray_icon::menu::MenuEvent;
+
+use crate::menu::{Cmd, Ui};
+use crate::settings::Settings;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -47,10 +56,80 @@ fn leaves_the_word(keycode: u16) -> bool {
     matches!(keycode, 96..=126)
 }
 
-struct State {
+/// Everything the program knows, in one place.
+///
+/// The event tap, the menu and the timer that builds the menu all run on the main thread,
+/// one after another, so a thread-local cell is all the sharing they need.
+struct App {
     session: Session,
+    settings: Settings,
     /// Control and Shift are down with nothing else pressed since: releasing them toggles.
     armed: bool,
+    /// The menu bar item. Absent until the run loop is going, and absent for good if it
+    /// could not be made; typing works either way.
+    ui: Option<Ui>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the app, if it exists and is not already in use further up the stack.
+fn with_app(f: impl FnOnce(&mut App)) {
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(app) = guard.as_mut() {
+                f(app);
+            }
+        }
+    });
+}
+
+impl App {
+    fn refresh(&self) {
+        if let Some(ui) = &self.ui {
+            ui.refresh(self.session.is_enabled(), &self.settings);
+        }
+    }
+
+    fn set_enabled(&mut self, on: bool) {
+        self.session.set_enabled(on);
+        self.refresh();
+    }
+
+    /// Take new settings: retype nothing, keep the language as it is, remember them.
+    fn apply(&mut self, settings: Settings) {
+        let on = self.session.is_enabled();
+        self.settings = settings;
+        self.session = Session::new(settings.engine());
+        self.session.set_enabled(on);
+        if let Err(e) = settings.save() {
+            eprintln!("phoga: could not save {}: {e}", Settings::path().display());
+        }
+        self.refresh();
+    }
+
+    fn on_menu(&mut self, cmd: Cmd) {
+        let mut s = self.settings;
+        match cmd {
+            Cmd::Toggle => return self.set_enabled(!self.session.is_enabled()),
+            Cmd::SetMethod(m) => s.method = m,
+            Cmd::SetToneStyle(t) => s.tone_style = t,
+            Cmd::ToggleSpellCheck => s.spell_check = !s.spell_check,
+            Cmd::OpenConfig => {
+                // Make sure there is a file to open, holding what is in effect now.
+                let _ = self.settings.save();
+                let _ = std::process::Command::new("open")
+                    .arg("-t")
+                    .arg(Settings::path())
+                    .spawn();
+                return self.refresh();
+            }
+            // A clean exit, which the login item is told not to restart.
+            Cmd::Quit => std::process::exit(0),
+        }
+        self.apply(s);
+    }
 }
 
 pub fn main() {
@@ -66,27 +145,53 @@ pub fn main() {
         }
         return;
     }
-    let cfg = match parse_config(&args) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("phoga: {e}\n");
-            print_help();
-            std::process::exit(2);
-        }
+    // For CI: put the menu bar item up, drive it, and leave. No keys are watched, so no
+    // permission is needed, and a machine nobody is sitting at can run it.
+    let smoke = args.first().map(String::as_str) == Some("--smoke-menu");
+    let args = if smoke { &args[1..] } else { &args[..] };
+
+    let mut settings = Settings::load();
+    if let Err(e) = apply_flags(&mut settings, args) {
+        eprintln!("phoga: {e}\n");
+        print_help();
+        std::process::exit(2);
+    }
+
+    if !smoke {
+        wait_for_accessibility();
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("phoga: not on the main thread");
+        std::process::exit(1);
     };
+    // An accessory application: a menu bar item, no Dock icon, no menu of its own.
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-    wait_for_accessibility();
+    let mut session = Session::new(settings.engine());
+    session.set_enabled(settings.enabled_at_start);
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(App {
+            session,
+            settings,
+            armed: false,
+            ui: None,
+        })
+    });
 
-    let state = Rc::new(RefCell::new(State {
-        session: Session::new(cfg),
-        armed: false,
-    }));
+    if smoke {
+        let _menu_timer = once_after(0.2, show_menu_bar_item);
+        let _check_timer = once_after(1.5, finish_smoke_test);
+        app.run();
+        return;
+    }
+
     // The tap's own port, needed inside the callback to switch the tap back on. It does
     // not exist until the tap does, hence the cell.
     let port: Rc<Cell<CFMachPortRef>> = Rc::new(Cell::new(std::ptr::null_mut()));
 
     let tap = {
-        let state = Rc::clone(&state);
         let port = Rc::clone(&port);
         CGEventTap::new(
             CGEventTapLocation::Session,
@@ -100,7 +205,7 @@ pub fn main() {
                 CGEventType::OtherMouseDown,
             ],
             move |proxy, etype, event| {
-                on_event(&state, port.get(), proxy, etype, event);
+                with_app(|app| on_event(app, port.get(), proxy, etype, event));
                 // `None` means "deliver the event as it now is". Swallowing is done by
                 // turning the event into a null event; see `swallow`.
                 None
@@ -124,18 +229,92 @@ pub fn main() {
         CFRunLoop::get_current().add_source(&source, kCFRunLoopCommonModes);
     }
     tap.enable();
+
+    // Menu clicks arrive on the main thread, from inside the menu's own event tracking.
+    MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+        if let Some(cmd) = Cmd::from_id(event.id.as_ref()) {
+            with_app(|app| app.on_menu(cmd));
+        }
+    }));
+
+    // The menu bar item has to be made once the application's run loop is going, so it is
+    // made from the loop: a timer that fires once, a moment after `run` starts.
+    let _menu_timer = once_after(0.2, show_menu_bar_item);
+
     eprintln!("phoga: running. Control+Shift turns Vietnamese on and off; Esc undoes a word.");
-    CFRunLoop::run_current();
+    app.run();
+}
+
+/// Call `callout` once on this thread's run loop, `seconds` from now. The timer has to be
+/// kept alive until then.
+fn once_after(
+    seconds: f64,
+    callout: extern "C" fn(CFRunLoopTimerRef, *mut c_void),
+) -> CFRunLoopTimer {
+    let mut context = CFRunLoopTimerContext {
+        version: 0,
+        info: std::ptr::null_mut(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    let fire_at = unsafe { CFAbsoluteTimeGetCurrent() } + seconds;
+    let timer = CFRunLoopTimer::new(fire_at, 0.0, 0, 0, callout, &mut context);
+    unsafe {
+        CFRunLoop::get_current().add_timer(&timer, kCFRunLoopCommonModes);
+    }
+    timer
+}
+
+/// The end of `--smoke-menu`: the item must be there, and must survive every command.
+extern "C" fn finish_smoke_test(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    let mut ok = false;
+    with_app(|app| {
+        if app.ui.is_none() {
+            return;
+        }
+        for cmd in [
+            Cmd::Toggle,
+            Cmd::SetMethod(Method::Vni),
+            Cmd::SetToneStyle(ToneStyle::Modern),
+            Cmd::ToggleSpellCheck,
+            Cmd::Toggle,
+        ] {
+            app.on_menu(cmd);
+        }
+        ok = app.settings.method == Method::Vni
+            && app.settings.tone_style == ToneStyle::Modern
+            && app.settings.spell_check
+            && Settings::load() == app.settings;
+    });
+    if ok {
+        println!("menu bar item: ok");
+        std::process::exit(0);
+    }
+    eprintln!("menu bar item: FAILED");
+    std::process::exit(1);
+}
+
+extern "C" fn show_menu_bar_item(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    with_app(|app| {
+        if app.ui.is_some() {
+            return;
+        }
+        match Ui::new(app.session.is_enabled(), &app.settings) {
+            Ok(ui) => app.ui = Some(ui),
+            // Not fatal: the hotkey and the config file still work.
+            Err(e) => eprintln!("phoga: no menu bar item: {e}"),
+        }
+    });
 }
 
 fn on_event(
-    state: &Rc<RefCell<State>>,
+    st: &mut App,
     port: CFMachPortRef,
     proxy: CGEventTapProxy,
     etype: CGEventType,
     event: &CGEvent,
 ) {
-    let mut st = state.borrow_mut();
     match etype {
         // macOS switches a tap off if its callback is ever slow, and never back on. If
         // that were left alone, phoga would silently stop composing until restarted.
@@ -149,14 +328,14 @@ fn on_event(
             st.armed = false;
             st.session.on_key(Key::Away);
         }
-        CGEventType::FlagsChanged => on_flags(&mut st, event.get_flags()),
-        CGEventType::KeyDown => on_key_down(&mut st, proxy, event),
+        CGEventType::FlagsChanged => on_flags(st, event.get_flags()),
+        CGEventType::KeyDown => on_key_down(st, proxy, event),
         _ => {}
     }
 }
 
 /// Control+Shift, pressed and released with nothing in between, toggles Vietnamese.
-fn on_flags(st: &mut State, flags: CGEventFlags) {
+fn on_flags(st: &mut App, flags: CGEventFlags) {
     let chord = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagShift;
     let held =
         flags & (chord | CGEventFlags::CGEventFlagAlternate | CGEventFlags::CGEventFlagCommand);
@@ -166,14 +345,13 @@ fn on_flags(st: &mut State, flags: CGEventFlags) {
         // One of the two came back up while the chord was intact.
         st.armed = false;
         let on = !st.session.is_enabled();
-        st.session.set_enabled(on);
-        announce(on);
+        st.set_enabled(on);
     } else {
         st.armed = false;
     }
 }
 
-fn on_key_down(st: &mut State, proxy: CGEventTapProxy, event: &CGEvent) {
+fn on_key_down(st: &mut App, proxy: CGEventTapProxy, event: &CGEvent) {
     if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == OURS {
         return;
     }
@@ -289,21 +467,6 @@ fn tap_key(proxy: CGEventTapProxy, keycode: u16, flags: CGEventFlags, text: Opti
     }
 }
 
-/// Tell the user which mode they are in. There is no menu bar icon yet, so a notification
-/// is the only feedback the toggle has.
-fn announce(on: bool) {
-    let text = if on {
-        "Tiếng Việt: BẬT"
-    } else {
-        "Tiếng Việt: TẮT"
-    };
-    let script = format!("display notification \"{text}\" with title \"phoga\"");
-    let _ = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .spawn();
-}
-
 /// Block until the user has granted Accessibility, prompting once.
 fn wait_for_accessibility() {
     if is_trusted(true) {
@@ -314,6 +477,10 @@ fn wait_for_accessibility() {
          Open System Settings → Privacy & Security → Accessibility and switch phoga on\n\
          (or the terminal you started it from). Waiting…"
     );
+    // Take the user straight to the right page instead of describing the way there.
+    let _ = std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn();
     while !is_trusted(false) {
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
@@ -333,13 +500,13 @@ fn is_trusted(prompt: bool) -> bool {
     }
 }
 
-fn parse_config(args: &[String]) -> Result<Config, String> {
-    let mut cfg = Config::default();
+/// Apply command-line options on top of the settings.
+fn apply_flags(s: &mut Settings, args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--method" => {
-                cfg.method = match it.next().map(String::as_str) {
+                s.method = match it.next().map(String::as_str) {
                     Some("telex") => Method::Telex,
                     Some("vni") => Method::Vni,
                     Some("both") => Method::Both,
@@ -348,25 +515,27 @@ fn parse_config(args: &[String]) -> Result<Config, String> {
                     }
                 }
             }
-            "--modern" => cfg.tone_style = ToneStyle::Modern,
-            "--auto-restore" => cfg.auto_restore = true,
+            "--modern" => s.tone_style = ToneStyle::Modern,
+            "--auto-restore" => s.auto_restore = true,
             // The default since 0.2.1. Still accepted, so an older login item keeps working.
-            "--no-auto-restore" => cfg.auto_restore = false,
+            "--no-auto-restore" => s.auto_restore = false,
             other => return Err(format!("unknown option {other}")),
         }
     }
-    Ok(cfg)
+    Ok(())
 }
 
 fn print_help() {
     println!(
         "phoga — phở gà, a Vietnamese input method\n\n\
          usage: phoga [options]            run in the foreground\n\
-         \x20      phoga install [options]    start at login with these options\n\n\
+         \x20      phoga install [options]    start at login, remembering these options\n\n\
          options:\n\
          \x20 --method telex|vni|both   input method (default telex)\n\
          \x20 --modern                  hoà, thuỷ instead of hòa, thủy\n\
          \x20 --auto-restore            put English words back at the space\n\n\
+         The menu bar item (V or E) changes the same settings, which are kept in\n\
+         ~/.config/phoga/config.toml.\n\n\
          while running:\n\
          \x20 Control+Shift   turn Vietnamese on and off\n\
          \x20 Esc             give back the raw keys of the word just typed"
@@ -377,20 +546,25 @@ const LABEL: &str = "io.github.batman1m2001-cyber.phoga";
 
 /// Write a LaunchAgent so phoga starts at login, and load it.
 fn install(options: &[String]) -> Result<(), String> {
-    parse_config(options)?;
+    // Options given here become the saved settings. They are not put in the login item:
+    // a setting changed from the menu later must not be undone at the next login.
+    if !options.is_empty() {
+        let mut settings = Settings::load();
+        apply_flags(&mut settings, options)?;
+        settings
+            .save()
+            .map_err(|e| format!("saving {}: {e}", Settings::path().display()))?;
+    }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find my own path: {e}"))?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
     let dir = format!("{home}/Library/LaunchAgents");
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {dir}: {e}"))?;
     let path = format!("{dir}/{LABEL}.plist");
 
-    let mut arguments = format!(
+    let arguments = format!(
         "        <string>{}</string>\n",
         xml_escape(&exe.to_string_lossy())
     );
-    for o in options {
-        arguments.push_str(&format!("        <string>{}</string>\n", xml_escape(o)));
-    }
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -399,7 +573,8 @@ fn install(options: &[String]) -> Result<(), String> {
          \x20   <key>Label</key>\n    <string>{LABEL}</string>\n\
          \x20   <key>ProgramArguments</key>\n    <array>\n{arguments}    </array>\n\
          \x20   <key>RunAtLoad</key>\n    <true/>\n\
-         \x20   <key>KeepAlive</key>\n    <true/>\n\
+         \x20   <key>KeepAlive</key>\n    <dict>\n\
+         \x20       <key>SuccessfulExit</key>\n        <false/>\n    </dict>\n\
          \x20   <key>StandardErrorPath</key>\n    <string>/tmp/phoga.log</string>\n\
          </dict>\n</plist>\n"
     );

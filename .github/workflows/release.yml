@@ -23,11 +23,48 @@ jobs:
           lipo -create -output dist/phoga \
             target/aarch64-apple-darwin/release/phoga-macos \
             target/x86_64-apple-darwin/release/phoga-macos
-          # lipo invalidates the linker's ad-hoc signatures, and Apple Silicon refuses to
-          # run unsigned code.
-          codesign --force --sign - dist/phoga
           lipo -info dist/phoga
+      - name: Sign
+        env:
+          P12: ${{ secrets.MACOS_SIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+        run: |
+          # lipo invalidates the linker's ad-hoc signatures, and Apple Silicon refuses to
+          # run unsigned code, so the binary is always signed with something.
+          #
+          # With the project's own certificate the signature names the same signer in
+          # every release. macOS ties the Accessibility grant to that signer, so an update
+          # keeps the permission. An ad-hoc signature is a hash of the file: every release
+          # is a stranger, and the user has to grant the permission again each time.
+          ID=io.github.batman1m2001-cyber.phoga
+          if [ -n "$P12" ]; then
+            KC="$RUNNER_TEMP/sign.keychain-db"
+            echo "$P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+            security create-keychain -p ci "$KC"
+            security set-keychain-settings "$KC"
+            security unlock-keychain -p ci "$KC"
+            security import "$RUNNER_TEMP/sign.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k ci "$KC" >/dev/null
+            security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+            HASH=$(security find-identity "$KC" | awk '/phoga self-signed/ {print $2; exit}')
+            codesign --force --identifier "$ID" --keychain "$KC" --sign "$HASH" dist/phoga
+            rm -f "$RUNNER_TEMP/sign.p12"
+            # Fail the release rather than quietly ship a signature that changes.
+            codesign -d -r- dist/phoga 2>&1 | tee req.txt
+            grep -q 'certificate leaf' req.txt
+          else
+            echo "::warning::no signing certificate configured, signing ad hoc"
+            codesign --force --identifier "$ID" --sign - dist/phoga
+          fi
+          codesign --verify --verbose dist/phoga
           dist/phoga --help
+          # Really creates the item on the runner's desktop session and drives its menu.
+          dist/phoga --smoke-menu &
+          pid=$!
+          ( sleep 30; kill -9 $pid 2>/dev/null ) &
+          wait $pid
+      - name: Package
+        run: |
           cp packaging/install-macos.sh dist/
           tar -C dist -czf phoga-macos-universal.tar.gz phoga
       - name: Publish

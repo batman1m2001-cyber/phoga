@@ -41,12 +41,19 @@ curl -fsSL https://github.com/batman1m2001-cyber/phoga/releases/latest/download/
 ```
 
 That downloads a universal binary (Apple Silicon and Intel) to `~/.local/bin/phoga` and
-sets it to start at login. No sudo, no Homebrew, no input source to add. macOS then asks
-once whether phoga may control the computer — **System Settings → Privacy & Security →
-Accessibility** — and it starts typing Vietnamese the moment that is switched on.
+sets it to start at login. No sudo, no Homebrew, no input source to add. It opens
+**System Settings → Privacy & Security → Accessibility** for you; switch phoga on there
+and it starts typing Vietnamese.
 
-`Control`+`Shift` toggles (a notification says which way), `Esc` undoes a word. Options go
-after `bash -s --`, for example `… | bash -s -- --method vni`; `phoga --help` lists them.
+A `V` sits in the menu bar, `E` when Vietnamese is off. Its menu is the same as the Linux
+indicator's — on and off, Telex or VNI, where the tone mark goes, spell check — and the
+settings are kept in the same `~/.config/phoga/config.toml`. `Control`+`Shift` toggles,
+`Esc` undoes a word.
+
+**Accessibility is the one permission phoga needs, and there is no way around it.**
+Typing without the underlined preedit means watching keys and posting keys, and on macOS
+that is what Accessibility gates. The alternative is to be an input source, which needs no
+permission and brings the underline back.
 
 On macOS phoga is an event tap rather than an input source. A key event there can carry a
 Unicode string, so it types `ế` directly and needs none of the keycode pool described
@@ -55,11 +62,14 @@ below. Things to know:
 - **The macOS front end is compiled and linked in CI on a real Mac runner, and its typing
   logic is shared with Linux and covered by the same tests — but it has not yet been run
   by hand on a Mac.** Treat the first install as a test and report what you see.
-- It is unsigned (ad-hoc signed). An update is a different binary to macOS, so the
-  Accessibility switch has to be turned on again after each one.
+- It is not signed by an Apple-registered developer. Releases are signed with the
+  project's own certificate, so the signer is the same from one release to the next and
+  an update should keep its Accessibility grant. A release built without that certificate
+  is signed ad hoc, and then the switch has to be turned on again after updating.
 - Password fields use Secure Input, which blocks every event tap. phoga does nothing
   there, by design of macOS.
-- No menu bar icon yet.
+- The menu bar item is created and driven in CI on a Mac runner, so it is known to come
+  up; what it looks like next to your other items has not been checked by eye.
 - Fields that autocomplete as you type — a browser's address bar, Spotlight — can react
   oddly to the backspaces phoga sends. Press `Control`+`Shift` there if it gets in the way.
 

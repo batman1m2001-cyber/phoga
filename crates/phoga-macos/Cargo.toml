@@ -15,3 +15,7 @@ phoga-engine = { workspace = true }
 core-graphics = "0.24"
 core-foundation = "0.10"
 foreign-types = "0.5"
+tray-icon = "0.24.2"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"

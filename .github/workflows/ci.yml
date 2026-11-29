@@ -28,6 +28,13 @@ jobs:
       # The Linux crates need evdev and do not build here; the engine and the macOS front
       # end are what ship on a Mac. This is the only place the front end is really linked.
       - run: cargo clippy -p phoga-engine -p phoga-macos --all-targets -- -D warnings
-      - run: cargo test -p phoga-engine
+      - run: cargo test -p phoga-engine -p phoga-macos
       - run: cargo build -p phoga-macos --release
       - run: ./target/release/phoga-macos --help
+      - name: Menu bar item smoke test
+        run: |
+          # Really creates the item on the runner's desktop session and drives its menu.
+          ./target/release/phoga-macos --smoke-menu &
+          pid=$!
+          ( sleep 30; kill -9 $pid 2>/dev/null ) &
+          wait $pid
