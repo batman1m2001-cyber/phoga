@@ -258,6 +258,13 @@ impl Pool {
     }
 
     /// How many keycodes were claimed.
+    /// Is Caps Lock on, as the X server sees it? Read-only.
+    pub fn caps_lock(&self) -> Option<bool> {
+        let root = self.conn.setup().roots.first()?.root;
+        let reply = self.conn.query_pointer(root).ok()?.reply().ok()?;
+        Some(u16::from(reply.mask) & u16::from(x11rb::protocol::xproto::KeyButMask::LOCK) != 0)
+    }
+
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }

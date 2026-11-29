@@ -104,6 +104,25 @@ pub fn run(cfg: &Config) -> Result<()> {
     if cfg.method == phoga_engine::Method::Telex {
         let got = run_case(&mut fake, &sink, "ww", &[])?;
         failures += report("ww", &got, "w");
+        for (keys, want) in [("Tieengs", "Tiếng"), ("VIEEJT", "VIỆT"), ("DDaij", "Đại")] {
+            let got = run_case(&mut fake, &sink, keys, &[])?;
+            failures += report(keys, &got, want);
+        }
+        // Caps Lock: the same keys in capitals, and Shift gives lowercase back.
+        let caps = phoga_input::Keystroke {
+            code: KeyCode::KEY_CAPSLOCK,
+            shift: false,
+        };
+        fake.tap(caps)?;
+        let got = run_case(&mut fake, &sink, "tieengs", &[])?;
+        failures += report("Caps tieengs", &got, "TIẾNG");
+        let got = run_case(&mut fake, &sink, "xin", &[])?;
+        failures += report("Caps xin", &got, "XIN");
+        let got = run_case(&mut fake, &sink, "Xin", &[])?;
+        failures += report("Caps Xin", &got, "xIN");
+        fake.tap(caps)?;
+        let got = run_case(&mut fake, &sink, "xin", &[])?;
+        failures += report("Caps off", &got, "xin");
 
         // Auto-restore is off by default, so an English word is left as composed...
         let got = run_case(&mut fake, &sink, "windows", &[KeyCode::KEY_SPACE])?;
@@ -272,6 +291,7 @@ impl FakeKeyboard {
 struct Screen {
     text: String,
     shift: bool,
+    caps: bool,
     /// Key presses seen since the last reset, of any kind.
     presses: usize,
 }
@@ -332,11 +352,20 @@ impl Sink {
         std::thread::spawn(move || {
             for (code, value) in rx {
                 // Resolve before taking the lock, so readers of the screen never wait on X.
-                let shift = shared.lock().unwrap().shift;
+                // Caps Lock flips Shift for letter keys, as the X server would.
+                let shift = {
+                    let scr = shared.lock().unwrap();
+                    let letter = phoga_input::keyboard::to_char(code, false)
+                        .is_some_and(|c| c.is_ascii_alphabetic());
+                    scr.shift ^ (scr.caps && letter)
+                };
                 let is_char_key = value == 1
                     && !matches!(
                         code,
-                        KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT | KeyCode::KEY_BACKSPACE
+                        KeyCode::KEY_LEFTSHIFT
+                            | KeyCode::KEY_RIGHTSHIFT
+                            | KeyCode::KEY_BACKSPACE
+                            | KeyCode::KEY_CAPSLOCK
                     );
                 let c = if is_char_key {
                     keymap.char_for(code, shift)
@@ -352,6 +381,8 @@ impl Sink {
                 }
                 match code {
                     KeyCode::KEY_LEFTSHIFT | KeyCode::KEY_RIGHTSHIFT => scr.shift = value != 0,
+                    KeyCode::KEY_CAPSLOCK if value == 1 => scr.caps = !scr.caps,
+                    KeyCode::KEY_CAPSLOCK => {}
                     KeyCode::KEY_BACKSPACE if value == 1 => {
                         scr.text.pop();
                     }
@@ -367,7 +398,12 @@ impl Sink {
     }
 
     fn reset(&self) {
-        *self.screen.lock().unwrap() = Screen::default();
+        // Caps Lock outlives a case, like it outlives a word on a real keyboard.
+        let mut scr = self.screen.lock().unwrap();
+        *scr = Screen {
+            caps: scr.caps,
+            ..Screen::default()
+        };
     }
 
     fn text(&self) -> String {

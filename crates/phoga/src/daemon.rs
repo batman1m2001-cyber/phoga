@@ -46,8 +46,23 @@ struct Supervisor {
     /// Keyed by name as well as path because a reset device reuses its node number: the
     /// path alone cannot tell "already grabbed" from "a different device, same node".
     known: Arc<Mutex<HashMap<String, String>>>,
+    /// How many scans in a row found this node with a key held down. See [`Self::grab`].
+    busy: Arc<Mutex<HashMap<String, u32>>>,
     ignore: Vec<String>,
     only: Vec<String>,
+}
+
+/// Scans to wait for a keyboard to have no key down before grabbing it regardless.
+/// Twenty scans is ten seconds, far longer than anyone holds a key while typing; past
+/// that the key is more likely broken than held, and no grab at all would be worse.
+const BUSY_SCANS: u32 = 20;
+
+/// Is any key on this device down right now, as the kernel sees it?
+fn any_key_down(device: &evdev::Device) -> bool {
+    device
+        .get_key_state()
+        .map(|keys| keys.iter().next().is_some())
+        .unwrap_or(false)
 }
 
 impl Supervisor {
@@ -55,6 +70,7 @@ impl Supervisor {
         Supervisor {
             tx,
             known: Arc::new(Mutex::new(HashMap::new())),
+            busy: Arc::new(Mutex::new(HashMap::new())),
             ignore,
             only,
         }
@@ -140,8 +156,29 @@ impl Supervisor {
         self.known.lock().unwrap().remove(base);
     }
 
+    /// Take the keyboard for ourselves — but only between keystrokes.
+    ///
+    /// A grab cuts the display server off from the device mid-sentence. If a key is down
+    /// at that instant the server has seen the press and will never see the release: it
+    /// believes the key is held, and auto-repeats it for as long as the grab lasts. That
+    /// is not just stray characters. A key repeating forever means the session is never
+    /// idle, which silently breaks everything that waits for idleness — screen blanking,
+    /// and the watchdog that revives a sleeping wireless dongle. So a keyboard with a key
+    /// down is left alone until the next scan.
     fn grab(&self, found: devices::Found, base: &str) -> bool {
         let mut device = found.device;
+        let waited = {
+            let mut busy = self.busy.lock().unwrap();
+            let n = busy.entry(base.to_string()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let patient = waited <= BUSY_SCANS;
+        if patient && any_key_down(&device) {
+            log::debug!("{} ({base}) has a key down, grabbing it later", found.name);
+            self.forget(base);
+            return false;
+        }
         if let Err(e) = device.grab() {
             // Not fatal: another process may hold the grab, and the other keyboards are
             // still worth having.
@@ -149,6 +186,14 @@ impl Supervisor {
             self.forget(base);
             return false;
         }
+        // A key can still land between the check and the grab. The kernel's view after
+        // the grab settles it: anything down now was pressed where the server saw it.
+        if patient && any_key_down(&device) {
+            let _ = device.ungrab();
+            self.forget(base);
+            return false;
+        }
+        self.busy.lock().unwrap().remove(base);
         log::info!("grabbed {} ({})", found.name, found.path.display());
 
         let tx = self.tx.clone();
@@ -266,6 +311,11 @@ impl Daemon {
         }
         daemon.pool.establish()?;
         daemon.engine.set_enabled(cfg.enabled_at_start);
+        // Caps Lock may already be on. The test harness is the exception: what it types
+        // never reaches the X server, so the server's lock says nothing about it.
+        if cfg.only_devices.is_empty() {
+            daemon.mods.caps = daemon.pool.caps_lock().unwrap_or(false);
+        }
         Ok(daemon)
     }
 
@@ -283,7 +333,15 @@ impl Daemon {
                 self.cfg.only_devices
             );
         }
-        let grabbed = supervisor.scan();
+        // A keyboard with a key down is skipped, so give the typist a moment to let go.
+        let mut grabbed = supervisor.scan();
+        for _ in 0..30 {
+            if grabbed > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            grabbed = supervisor.scan();
+        }
         if grabbed == 0 {
             // Nothing will be typed, so do not leave Vietnamese keysyms sitting in
             // someone's keymap on the way out.
@@ -585,12 +643,20 @@ impl Daemon {
             return Ok(());
         }
         let held: Vec<KeyCode> = self.held.iter().copied().collect();
+        // Under Caps Lock the server flips the case of every letter key, so ask for the
+        // opposite of what we want: plain `t` for `T`, and Shift+`t` for `t`.
+        let caps = self.mods.caps;
         let (vkbd, pool) = (&mut self.vkbd, &mut self.pool);
         vkbd.without_mods(&held, |vk| {
             vk.backspace(t.backspaces)?;
             for c in t.insert.chars() {
                 match pool.resolve(c) {
-                    Some(k) => vk.send(k)?,
+                    Some(mut k) => {
+                        if caps && c.is_ascii_alphabetic() {
+                            k.shift = !k.shift;
+                        }
+                        vk.send(k)?
+                    }
                     None => log::error!("no keycode available for {c:?}, dropping it"),
                 }
             }

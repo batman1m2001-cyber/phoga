@@ -551,3 +551,33 @@ fn a_single_w_is_enough_for_a_closed_uo() {
         assert_eq!(telex(keys), want, "telex {keys}");
     }
 }
+
+#[test]
+fn a_doubling_key_may_come_late() {
+    // Unikey lets the stroke and the circumflex be typed after the rest of the syllable.
+    for (keys, want) in [
+        ("dojdong", "động"),
+        ("dangd", "đang"),
+        ("duongwfd", "đường"),
+        ("tiengse", "tiếng"),
+        ("muonso", "muốn"),
+        ("caua", "câu"),
+        ("nganfa", "ngần"),
+    ] {
+        assert_eq!(telex(keys), want, "telex {keys}");
+    }
+}
+
+#[test]
+fn a_late_key_only_lands_where_vietnamese_allows_it() {
+    for (keys, want) in [
+        ("ngoeoj", "ngoẹo"),
+        ("decided", "decided"),
+        ("hoao", "hoao"),
+        // And typing it again takes it back, like any other repeated key.
+        ("dangdd", "dangd"),
+        ("dataa", "data"),
+    ] {
+        assert_eq!(telex(keys), want, "telex {keys}");
+    }
+}

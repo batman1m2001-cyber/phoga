@@ -427,7 +427,8 @@ impl Engine {
                         .letters
                         .last()
                         .filter(|l| l.base.eq_ignore_ascii_case(&'d'))
-                        .map(|_| self.letters.len() - 1),
+                        .map(|_| self.letters.len() - 1)
+                        .or_else(|| self.late_d()),
                     Target::LastAccepting => self
                         .letters
                         .iter()
@@ -574,6 +575,49 @@ impl Engine {
         }
     }
 
+    /// The `d` that opens the word, for a second `d` typed later on: `dangd` → `đang`.
+    ///
+    /// People type the stroke when they notice it is missing, which is often after the
+    /// rest of the syllable. Only taken when the word so far is shaped like Vietnamese,
+    /// so `decided` is left alone.
+    fn late_d(&self) -> Option<usize> {
+        let first = self.letters.first()?;
+        if !first.base.eq_ignore_ascii_case(&'d') {
+            return None;
+        }
+        if first.dstroke {
+            // Already there: the caller takes it off again, like any repeated key.
+            return Some(0);
+        }
+        let mut trial = self.letters.clone();
+        trial[0].dstroke = true;
+        syllable::is_possible(&trial, self.tone, self.cfg.tone_style).then_some(0)
+    }
+
+    /// A vowel in the nucleus for a doubling key typed later on: `tiengse` → `tiếng`,
+    /// `caua` → `câu`. Same idea as [`Engine::late_d`], and the same guard: the result
+    /// has to be a possible syllable, which is what keeps `ngoeo` from becoming `ngôe`.
+    fn late_vowel(&self, key: char, vmod: VMod) -> Option<usize> {
+        let nucleus = syllable::split(&self.letters)?.nucleus;
+        let matches = |i: &usize| self.letters[*i].base.eq_ignore_ascii_case(&key);
+        if let Some(i) = nucleus
+            .clone()
+            .rev()
+            .filter(matches)
+            .find(|&i| self.letters[i].vmod == vmod)
+        {
+            return Some(i);
+        }
+        nucleus.rev().filter(matches).find(|&i| {
+            if self.letters[i].vmod != VMod::None {
+                return false;
+            }
+            let mut trial = self.letters.clone();
+            trial[i].vmod = vmod;
+            syllable::is_possible(&trial, self.tone, self.cfg.tone_style)
+        })
+    }
+
     fn find_mod_target(&self, vmod: VMod, target: Target) -> Option<usize> {
         let accepts = |l: &Letter| {
             l.vmod == vmod || (l.is_vowel() && chars::vowel(l.base, vmod, Tone::None).is_some())
@@ -582,7 +626,10 @@ impl Engine {
             Target::Doubled(k) => {
                 let i = self.letters.len().checked_sub(1)?;
                 let l = &self.letters[i];
-                (l.base.eq_ignore_ascii_case(&k) && accepts(l)).then_some(i)
+                if l.base.eq_ignore_ascii_case(&k) && accepts(l) {
+                    return Some(i);
+                }
+                self.late_vowel(k, vmod)
             }
             Target::LastAccepting => self.letters.iter().rposition(accepts),
         }
