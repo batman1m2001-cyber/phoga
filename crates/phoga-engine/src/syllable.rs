@@ -174,6 +174,11 @@ const NUCLEI: &[&str] = &[
     "uyu", "yêu",
 ];
 
+/// Is this string of bare vowels a nucleus Vietnamese has?
+pub(crate) fn is_nucleus(bare: &str) -> bool {
+    NUCLEI.contains(&bare)
+}
+
 const CODAS: &[&str] = &["", "c", "ch", "m", "n", "ng", "nh", "p", "t"];
 
 /// Codas that stop the airflow. Vietnamese syllables ending in one of these carry only

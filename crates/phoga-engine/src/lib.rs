@@ -160,6 +160,14 @@ pub struct Engine {
     shown: String,
     /// The keystrokes of this word exactly as typed, for putting them back.
     raw: String,
+    /// A tone key was pressed twice to get the letter instead (`ass` → `as`). From there
+    /// to the end of the word tone keys are plain letters, so `asss` is `ass` and not `ás`.
+    no_tone: bool,
+    /// The same for the keys that reshape a letter (`aaa` → `aa`, `ww` → `w`, `ddd` → `dd`).
+    no_mod: bool,
+    /// The `ư` that a lone Telex `w` turned into: its index, and the key as typed, so a
+    /// second `w` can turn it back into the letter.
+    w_letter: Option<(usize, char)>,
     enabled: bool,
 }
 
@@ -171,6 +179,9 @@ impl Engine {
             tone: Tone::None,
             shown: String::new(),
             raw: String::new(),
+            no_tone: false,
+            no_mod: false,
+            w_letter: None,
             enabled: true,
         }
     }
@@ -209,6 +220,9 @@ impl Engine {
         self.tone = Tone::None;
         self.shown.clear();
         self.raw.clear();
+        self.no_tone = false;
+        self.no_mod = false;
+        self.w_letter = None;
     }
 
     /// Has the engine turned this word into something other than what was typed?
@@ -280,6 +294,8 @@ impl Engine {
         self.raw.push(c);
         let snapshot = (self.letters.clone(), self.tone);
         let consumed = match self.cfg.method.action(c) {
+            Some(Action::Tone(_) | Action::ClearTone) if self.no_tone => false,
+            Some(Action::Mod(..) | Action::DStroke(_) | Action::Horn4W) if self.no_mod => false,
             Some(action) => self.act(action, c),
             None => false,
         };
@@ -317,6 +333,12 @@ impl Engine {
         if carries_tone == Some(removed) || self.letters.is_empty() {
             self.tone = Tone::None;
         }
+        // Editing by hand is a fresh start: whatever was escaped earlier can be typed again.
+        self.no_tone = false;
+        self.no_mod = false;
+        if self.w_letter.is_some_and(|(i, _)| i >= self.letters.len()) {
+            self.w_letter = None;
+        }
         let edit = self.flush();
         // After an edit by hand the original keystrokes no longer describe the word, so
         // what is on screen becomes the new baseline and there is nothing to put back.
@@ -324,7 +346,7 @@ impl Engine {
         Some(edit)
     }
 
-    /// Keep `uơ` and `ươ` apart, which depends on what follows.
+    /// Keep `uơ`, `ưo` and `ươ` apart, which depends on what follows.
     ///
     /// Vietnamese has no open `ươ`: with nothing after it the pair is written `uơ`
     /// (`thuở`, `huơ`), and with a final consonant or glide it is `ươ` (`nước`, `người`,
@@ -339,9 +361,18 @@ impl Engine {
             let is_pair = self.letters[i].base.eq_ignore_ascii_case(&'u')
                 && self.letters[i + 1].base.eq_ignore_ascii_case(&'o')
                 && self.letters[i + 1].vmod == VMod::Horn;
+            let open = i + 2 == self.letters.len();
             if is_pair {
-                let open = i + 2 == self.letters.len();
                 self.letters[i].vmod = if open { VMod::None } else { VMod::Horn };
+            }
+            // And the other way round: `ưo` with something after it can only be `ươ`, so
+            // `truwong` is `trương` without a second `w`.
+            let half = self.letters[i].base.eq_ignore_ascii_case(&'u')
+                && self.letters[i].vmod == VMod::Horn
+                && self.letters[i + 1].base.eq_ignore_ascii_case(&'o')
+                && self.letters[i + 1].vmod == VMod::None;
+            if half && !open {
+                self.letters[i + 1].vmod = VMod::Horn;
             }
         }
     }
@@ -370,6 +401,7 @@ impl Engine {
                 if self.tone == t {
                     // Same tone key twice: undo it and take the key literally (`ass` → `as`).
                     self.tone = Tone::None;
+                    self.no_tone = true;
                     false
                 } else if syllable::tone_index(&self.letters, self.cfg.tone_style).is_some() {
                     self.tone = t;
@@ -413,6 +445,7 @@ impl Engine {
                 match found {
                     Some(i) if self.letters[i].dstroke => {
                         self.letters[i].dstroke = false;
+                        self.no_mod = true;
                         false
                     }
                     Some(i) => {
@@ -428,9 +461,20 @@ impl Engine {
 
     /// Telex `w`, which has three jobs depending on what it follows.
     fn act_w(&mut self, key: char) -> bool {
+        // `ww`: the first `w` became `ư`, the second says a `w` was what was wanted.
+        if let Some((i, typed)) = self.w_letter {
+            if i + 1 == self.letters.len() {
+                self.letters[i] = Letter::plain(typed);
+                self.w_letter = None;
+                self.no_mod = true;
+                return true;
+            }
+        }
+
         let Some(nucleus) = syllable::split(&self.letters).map(|s| s.nucleus) else {
             // No vowel yet: `w` is itself the vowel `ư`. `tw` → `tư`.
             let base = if key.is_ascii_uppercase() { 'U' } else { 'u' };
+            self.w_letter = Some((self.letters.len(), key));
             self.letters.push(Letter {
                 base,
                 vmod: VMod::Horn,
@@ -443,21 +487,52 @@ impl Engine {
             return done;
         }
 
-        // Otherwise the last `a`, `o` or `u` of the nucleus takes the mark, and its own
-        // identity decides which: a breve for `a`, a horn for `o` and `u`. Picking the
-        // last vowel rather than the last `o`/`u` is what keeps `hoawc` at `hoăc` instead
-        // of turning it into `hoơc`.
-        let found = self.letters[nucleus.clone()]
+        // A second `w` takes back what the first one did: `aww` → `aw`, `muaww` → `muaw`.
+        let marked = |l: &Letter| matches!(l.vmod, VMod::Horn | VMod::Breve);
+        if self.letters[nucleus.clone()].iter().any(marked) {
+            for i in nucleus {
+                if marked(&self.letters[i]) {
+                    self.letters[i].vmod = VMod::None;
+                }
+                if let Some((_, typed)) = self.w_letter.filter(|&(w, _)| w == i) {
+                    self.letters[i] = Letter::plain(typed);
+                    self.w_letter = None;
+                }
+            }
+            self.no_mod = true;
+            return false;
+        }
+
+        // Otherwise one of the `a`, `o`, `u` of the nucleus takes the mark, and its own
+        // identity decides which: a breve for `a`, a horn for `o` and `u`. The last one
+        // that leaves a real Vietnamese nucleus wins, which gives `hoăc` for `hoawc` but
+        // `mưa` for `muaw` and `hưu` for `huuw`: there is no `uă` or `uư`.
+        let mark = |l: &Letter| {
+            if l.base.eq_ignore_ascii_case(&'a') {
+                VMod::Breve
+            } else {
+                VMod::Horn
+            }
+        };
+        let candidates: Vec<usize> = nucleus
+            .clone()
+            .rev()
+            .filter(|&i| matches!(self.letters[i].base.to_ascii_lowercase(), 'a' | 'o' | 'u'))
+            .collect();
+        let fits = |&i: &usize| {
+            let mut trial = self.letters[nucleus.clone()].to_vec();
+            trial[i - nucleus.start].vmod = mark(&self.letters[i]);
+            let bare: String = trial.iter().map(|l| l.bare_lower()).collect();
+            syllable::is_nucleus(&bare)
+        };
+        let found = candidates
             .iter()
-            .rposition(|l| matches!(l.base.to_ascii_lowercase(), 'a' | 'o' | 'u'))
-            .map(|off| nucleus.start + off);
+            .copied()
+            .find(|i| fits(i))
+            .or(candidates.first().copied());
         match found {
             Some(i) => {
-                let vmod = if self.letters[i].base.eq_ignore_ascii_case(&'a') {
-                    VMod::Breve
-                } else {
-                    VMod::Horn
-                };
+                let vmod = mark(&self.letters[i]);
                 self.set_vmod(i, vmod)
             }
             None => false,
@@ -485,6 +560,7 @@ impl Engine {
         if self.letters[b].vmod == VMod::Horn {
             self.letters[a].vmod = VMod::None;
             self.letters[b].vmod = VMod::None;
+            self.no_mod = true;
             return Some(false);
         }
         self.letters[a].vmod = VMod::Horn;
@@ -499,6 +575,7 @@ impl Engine {
     fn set_vmod(&mut self, i: usize, vmod: VMod) -> bool {
         if self.letters[i].vmod == vmod {
             self.letters[i].vmod = VMod::None;
+            self.no_mod = true;
             false
         } else {
             self.letters[i].vmod = vmod;

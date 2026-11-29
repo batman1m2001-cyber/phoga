@@ -476,3 +476,77 @@ fn backspacing_makes_the_screen_the_new_baseline() {
     // The user edited by hand; phoga must not second-guess the result.
     assert!(e.end_word().fix.is_none());
 }
+
+#[test]
+fn a_second_w_gives_the_letter_back() {
+    // What Unikey does, and what people rely on to type a `w` without switching off.
+    for (keys, want) in [
+        ("ww", "w"),
+        ("Ww", "W"),
+        ("tww", "tw"),
+        ("www", "ww"),
+        ("aww", "aw"),
+        ("muaww", "muaw"),
+        ("twaw", "twaw"),
+    ] {
+        assert_eq!(telex(keys), want, "telex {keys}");
+    }
+}
+
+#[test]
+fn once_escaped_a_key_stays_a_letter_for_the_rest_of_the_word() {
+    for (keys, want) in [
+        ("asss", "ass"),
+        ("afff", "aff"),
+        ("classes", "clases"),
+        ("aaaa", "aaa"),
+        ("oooo", "ooo"),
+        ("dddd", "ddd"),
+        ("awww", "aww"),
+        ("uowww", "uoww"),
+        // An escaped vowel does not stop the tone: these are real words.
+        ("xooongf", "xoòng"),
+        ("mooocs", "moóc"),
+    ] {
+        assert_eq!(telex(keys), want, "telex {keys}");
+    }
+}
+
+#[test]
+fn backspace_lifts_an_escape() {
+    let mut e = Engine::new(Config::default());
+    for c in "aaa".chars() {
+        e.key(c);
+    }
+    assert_eq!(e.text(), "aa");
+    e.backspace();
+    e.key('a');
+    assert_eq!(e.text(), "â");
+}
+
+#[test]
+fn w_marks_the_vowel_that_makes_a_real_nucleus() {
+    for (keys, want) in [
+        ("muaw", "mưa"),
+        ("chuaw", "chưa"),
+        ("huuw", "hưu"),
+        ("cuuws", "cứu"),
+        ("guiwr", "gửi"),
+        ("hoawc", "hoăc"),
+        ("quaw", "quă"),
+    ] {
+        assert_eq!(telex(keys), want, "telex {keys}");
+    }
+}
+
+#[test]
+fn a_single_w_is_enough_for_a_closed_uo() {
+    for (keys, want) in [
+        ("huwong", "hương"),
+        ("truwongf", "trường"),
+        ("nuwocs", "nước"),
+        ("uwo", "ưo"),
+    ] {
+        assert_eq!(telex(keys), want, "telex {keys}");
+    }
+}

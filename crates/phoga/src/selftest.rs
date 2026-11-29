@@ -103,6 +103,9 @@ pub fn run(cfg: &Config) -> Result<()> {
 
     if cfg.method == phoga_engine::Method::Telex {
         // An English word that cannot be Vietnamese comes back when the word ends.
+        let got = run_case(&mut fake, &sink, "ww", &[])?;
+        failures += report("ww", &got, "w");
+
         let got = run_case(&mut fake, &sink, "windows", &[KeyCode::KEY_SPACE])?;
         failures += report("windows␣", &got, "windows ");
         // One that looks Vietnamese needs the undo key: mid-word...
@@ -492,6 +495,12 @@ impl Daemon {
             // service daemon's virtual keyboard by mistake and swallow the user's typing.
             .arg("--virtual-name")
             .arg(SINK_NAME)
+            // The cases below describe the defaults, so the daemon under test must not
+            // pick up whatever the person running this has in their own config file.
+            .env(
+                "XDG_CONFIG_HOME",
+                std::env::temp_dir().join(format!("phoga-selftest-{}", std::process::id())),
+            )
             // Pass the parent's level through so the daemon can be debugged from here.
             .env(
                 "RUST_LOG",
