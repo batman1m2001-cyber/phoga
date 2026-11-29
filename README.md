@@ -112,14 +112,17 @@ Press a diacritic key twice to escape it: `ass` is `as`, `aaa` is `aa`.
 
 ### Typing English without switching off
 
-Telex eats English: `windows` wants to become `ưindớ`. Two things give it back, and
-neither needs the toggle.
+Telex eats English: `windows` wants to become `wíndow`. Three things give it back, and
+none needs the toggle.
 
-**It comes back by itself at the space** when what was composed cannot be Vietnamese.
-phoga checks the finished word against a table of every written Vietnamese rime; a word
+**Press the key twice** to get the letter instead of the mark: `ww` is `w`, `ass` is `as`.
+From there to the end of the word that kind of key stays a plain letter.
+
+**It can come back by itself at the space** when what was composed cannot be Vietnamese.
+This is off by default; `auto_restore = true` turns it on. phoga then checks the finished word against a table of every written Vietnamese rime; a word
 that does not fit — `windows`, `class`, `your`, `password` — is replaced with exactly the
 keys you typed, before the space lands. Words with no vowel are never touched, so `đc` and
-`đt` stay as you meant them. `auto_restore = false` turns this off.
+`đt` stay as you meant them. It cannot catch `this` or `test`, which is why it is opt-in.
 
 **`Esc` undoes the word you just typed**, mid-word or straight after the space that ended
 it. This is for the lookalikes no check can catch, because they are real Vietnamese
@@ -153,7 +156,7 @@ icon; it is never a reason not to type. `--no-tray` turns it off.
 method = "telex"            # telex | vni | both
 tone_style = "traditional"  # hòa, thủy  |  "modern" → hoà, thuỷ
 spell_check = false
-auto_restore = true         # put English words back at the space
+auto_restore = false        # true: put English words back at the space
 esc_restores = true         # Esc undoes the word just typed
 toggle = "ctrl+shift"
 enabled_at_start = true

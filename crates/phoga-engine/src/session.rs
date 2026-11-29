@@ -137,7 +137,19 @@ mod tests {
 
     /// Type keys into a session and return what a text field would show.
     fn screen(keys: &[Key]) -> String {
-        let mut s = Session::new(Config::default());
+        screen_with(Config::default(), keys)
+    }
+
+    fn restoring(keys: &[Key]) -> String {
+        let cfg = Config {
+            auto_restore: true,
+            ..Config::default()
+        };
+        screen_with(cfg, keys)
+    }
+
+    fn screen_with(cfg: Config, keys: &[Key]) -> String {
+        let mut s = Session::new(cfg);
         let mut out = String::new();
         let apply = |t: &Transform, out: &mut String| {
             for _ in 0..t.backspaces {
@@ -181,15 +193,15 @@ mod tests {
 
     #[test]
     fn english_comes_back_at_the_space() {
-        assert_eq!(screen(&chars("windows server ")), "windows server ");
-        assert_eq!(screen(&chars("your password, ")), "your password, ");
+        assert_eq!(restoring(&chars("windows server ")), "windows server ");
+        assert_eq!(restoring(&chars("your password, ")), "your password, ");
     }
 
     #[test]
     fn finish_restores_too() {
         let mut keys = chars("windows");
         keys.push(Key::Finish);
-        assert_eq!(screen(&keys), "windows");
+        assert_eq!(restoring(&keys), "windows");
     }
 
     #[test]

@@ -349,6 +349,8 @@ fn parse_config(args: &[String]) -> Result<Config, String> {
                 }
             }
             "--modern" => cfg.tone_style = ToneStyle::Modern,
+            "--auto-restore" => cfg.auto_restore = true,
+            // The default since 0.2.1. Still accepted, so an older login item keeps working.
             "--no-auto-restore" => cfg.auto_restore = false,
             other => return Err(format!("unknown option {other}")),
         }
@@ -364,7 +366,7 @@ fn print_help() {
          options:\n\
          \x20 --method telex|vni|both   input method (default telex)\n\
          \x20 --modern                  hoà, thuỷ instead of hòa, thủy\n\
-         \x20 --no-auto-restore         do not put English words back at the space\n\n\
+         \x20 --auto-restore            put English words back at the space\n\n\
          while running:\n\
          \x20 Control+Shift   turn Vietnamese on and off\n\
          \x20 Esc             give back the raw keys of the word just typed"

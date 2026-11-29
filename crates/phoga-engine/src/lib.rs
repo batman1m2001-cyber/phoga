@@ -82,7 +82,7 @@ pub enum ToneStyle {
 }
 
 /// Engine configuration.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct Config {
@@ -100,20 +100,11 @@ pub struct Config {
     /// When a word ends and what was composed is not a well-formed Vietnamese syllable,
     /// put back exactly what was typed. `windows` comes out as `windows`, not `ưindớ`.
     ///
-    /// On by default. It only ever fires on words the engine changed, and never on a word
-    /// with no vowel, so abbreviations like `đc` and `đt` are left alone.
+    /// Off by default: it catches `windows` but not `this` or `test`, which are
+    /// well-formed syllables once composed, and a correction that comes only some of the
+    /// time is harder to type with than none. It only ever fires on words the engine
+    /// changed, and never on a word with no vowel, so `đc` and `đt` are left alone.
     pub auto_restore: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            method: Method::default(),
-            tone_style: ToneStyle::default(),
-            spell_check: false,
-            auto_restore: true,
-        }
-    }
 }
 
 /// What happened when a word ended. See [`Engine::end_word`].

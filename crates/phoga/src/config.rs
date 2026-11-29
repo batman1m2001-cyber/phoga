@@ -57,7 +57,7 @@ impl Default for Config {
             method: Method::Telex,
             tone_style: ToneStyle::Traditional,
             spell_check: false,
-            auto_restore: true,
+            auto_restore: false,
             esc_restores: true,
             toggle: "ctrl+shift".to_string(),
             enabled_at_start: true,

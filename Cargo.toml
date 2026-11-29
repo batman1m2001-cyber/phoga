@@ -3,7 +3,7 @@ members = ["crates/phoga-engine", "crates/phoga-input", "crates/phoga-x11", "cra
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT OR Apache-2.0"
@@ -11,9 +11,9 @@ repository = "https://github.com/batman1m2001-cyber/phoga"
 authors = ["Le Quang Thang"]
 
 [workspace.dependencies]
-phoga-engine = { path = "crates/phoga-engine", version = "0.2.0" }
-phoga-input  = { path = "crates/phoga-input", version = "0.2.0" }
-phoga-x11    = { path = "crates/phoga-x11", version = "0.2.0" }
+phoga-engine = { path = "crates/phoga-engine", version = "0.2.1" }
+phoga-input  = { path = "crates/phoga-input", version = "0.2.1" }
+phoga-x11    = { path = "crates/phoga-x11", version = "0.2.1" }
 anyhow = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

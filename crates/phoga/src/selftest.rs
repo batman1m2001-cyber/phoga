@@ -102,12 +102,16 @@ pub fn run(cfg: &Config) -> Result<()> {
     failures += report("+backspace", &got, "tiến");
 
     if cfg.method == phoga_engine::Method::Telex {
-        // An English word that cannot be Vietnamese comes back when the word ends.
         let got = run_case(&mut fake, &sink, "ww", &[])?;
         failures += report("ww", &got, "w");
 
+        // Auto-restore is off by default, so an English word is left as composed...
         let got = run_case(&mut fake, &sink, "windows", &[KeyCode::KEY_SPACE])?;
-        failures += report("windows␣", &got, "windows ");
+        failures += report("windows␣", &got, "wíndow ");
+        // ...and the undo key still gives it back.
+        let tail = [KeyCode::KEY_SPACE, KeyCode::KEY_ESC];
+        let got = run_case(&mut fake, &sink, "windows", &tail)?;
+        failures += report("windows␣+Esc", &got, "windows ");
         // One that looks Vietnamese needs the undo key: mid-word...
         let got = run_case(&mut fake, &sink, "test", &[KeyCode::KEY_ESC])?;
         failures += report("test+Esc", &got, "test");

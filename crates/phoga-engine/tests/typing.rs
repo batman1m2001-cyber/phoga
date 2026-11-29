@@ -338,8 +338,12 @@ fn spell_check_refuses_impossible_diacritics() {
 }
 
 fn end(keys: &str) -> String {
-    // What ends up on screen after typing `keys` and then a word break.
-    let mut e = Engine::new(Config::default());
+    // What ends up on screen after typing `keys` and then a word break, with
+    // auto-restore switched on.
+    let mut e = Engine::new(Config {
+        auto_restore: true,
+        ..Config::default()
+    });
     let mut screen = String::new();
     for c in keys.chars() {
         let t = e.key(c);
@@ -455,11 +459,8 @@ fn a_kept_word_reports_both_forms_for_a_later_undo() {
 }
 
 #[test]
-fn auto_restore_can_be_switched_off() {
-    let mut e = Engine::new(Config {
-        auto_restore: false,
-        ..Config::default()
-    });
+fn auto_restore_is_off_unless_asked_for() {
+    let mut e = Engine::new(Config::default());
     for c in "windows".chars() {
         e.key(c);
     }
