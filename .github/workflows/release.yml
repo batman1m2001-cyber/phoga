@@ -43,7 +43,9 @@ jobs:
             security create-keychain -p ci "$KC"
             security set-keychain-settings "$KC"
             security unlock-keychain -p ci "$KC"
-            security import "$RUNNER_TEMP/sign.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+            # A secret set from a file keeps the file's trailing newline.
+            PW=$(printf %s "$P12_PASSWORD" | tr -d '\r\n')
+            security import "$RUNNER_TEMP/sign.p12" -k "$KC" -P "$PW" -T /usr/bin/codesign
             security set-key-partition-list -S apple-tool:,apple: -s -k ci "$KC" >/dev/null
             security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
             HASH=$(security find-identity "$KC" | awk '/phoga self-signed/ {print $2; exit}')
