@@ -88,6 +88,10 @@ pub fn run(cfg: &Config) -> Result<()> {
             ("ruowuj", "rượu"),
             ("nguoiwf", "người"),
             ("hoaf", "hòa"),
+            ("soongs", "sống"),
+            ("cuxng", "cũng"),
+            ("maast", "mất"),
+            ("cuoois", "cuối"),
         ],
     };
 
@@ -95,6 +99,19 @@ pub fn run(cfg: &Config) -> Result<()> {
     for (keys, want) in cases {
         let got = run_case(&mut fake, &sink, keys, &[])?;
         failures += report(keys, &got, want);
+    }
+
+    // Fast typing: keys overlap.
+    if cfg.method != phoga_engine::Method::Vni {
+        for (keys, want) in [
+            ("soongs", "sống"),
+            ("cuxng", "cũng"),
+            ("maast", "mất"),
+            ("tieesng", "tiếng"),
+        ] {
+            let got = run_rollover(&mut fake, &sink, keys)?;
+            failures += report(&format!("{keys} fast"), &got, want);
+        }
     }
 
     // Backspace has its own path through the engine.
@@ -235,6 +252,42 @@ fn run_case(fake: &mut FakeKeyboard, sink: &Sink, keys: &str, tail: &[KeyCode]) 
     let text = sink.text();
 
     // Clear the daemon's word buffer so cases cannot bleed into each other.
+    fake.tap(phoga_input::Keystroke {
+        code: KeyCode::KEY_SPACE,
+        shift: false,
+    })?;
+    std::thread::sleep(Duration::from_millis(60));
+    Ok(text)
+}
+
+/// Type `keys` the way a fast typist does: each key goes down before the one before it
+/// comes up. This is what exposed a daemon that let a letter's own key through and then
+/// retyped that letter while it was still held — the kernel drops a press of a key that
+/// is already down, so `soongs` came out `sốn`.
+fn run_rollover(fake: &mut FakeKeyboard, sink: &Sink, keys: &str) -> Result<String> {
+    sink.reset();
+    let mut prev: Option<KeyCode> = None;
+    for c in keys.chars() {
+        let k = phoga_input::keyboard::from_char(c)
+            .with_context(|| format!("{c:?} is not on a US layout"))?;
+        // The same key twice cannot overlap with itself: it has to come up first.
+        if prev == Some(k.code) {
+            fake.raw(k.code, 0)?;
+            prev = None;
+        }
+        fake.raw(k.code, 1)?;
+        std::thread::sleep(Duration::from_millis(8));
+        if let Some(p) = prev.take() {
+            fake.raw(p, 0)?;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+        prev = Some(k.code);
+    }
+    if let Some(p) = prev {
+        fake.raw(p, 0)?;
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    let text = sink.text();
     fake.tap(phoga_input::Keystroke {
         code: KeyCode::KEY_SPACE,
         shift: false,

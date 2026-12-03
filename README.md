@@ -128,16 +128,36 @@ none needs the toggle.
 **Press the key twice** to get the letter instead of the mark: `ww` is `w`, `ass` is `as`.
 From there to the end of the word that kind of key stays a plain letter.
 
-**It can come back by itself at the space** when what was composed cannot be Vietnamese.
-This is off by default; `auto_restore = true` turns it on. phoga then checks the finished word against a table of every written Vietnamese rime; a word
-that does not fit — `windows`, `class`, `your`, `password` — is replaced with exactly the
-keys you typed, before the space lands. Words with no vowel are never touched, so `đc` and
-`đt` stay as you meant them. It cannot catch `this` or `test`, which is why it is opt-in.
+**English detection** (`auto_restore = true`) gives English words back by itself, at the
+space or as soon as a word cannot be Vietnamese — `windows` never shows a `ư` on the way.
+It judges each word the way a reader would, and it is built on one promise: **Vietnamese
+always types**. In order:
 
-**`Esc` undoes the word you just typed**, mid-word or straight after the space that ended
-it. This is for the lookalikes no check can catch, because they are real Vietnamese
-syllables: `test` → `tét`, `is` → `í`, `this` → `thí`. `Esc` is only swallowed when there
-is something to undo; otherwise it is an ordinary Escape.
+- A word that cannot be Vietnamese in any spelling (`windows`, `class`, `password`) goes
+  back to its keystrokes. A slip on a Vietnamese word (`khôngg`) does not: a letter you
+  reshaped on purpose (`aa`, `dd`, `ow`) says it was Vietnamese.
+- A word whose Telex form *is* a real syllable — `test`/`tét`, `this`/`thí`, `been`/`bên`
+  — is weighed: how common the English word is, how common the syllable is, and what
+  language the sentence is in. Everyday Vietnamese wins outright: `bên`, `thế`, `cả`, `á`
+  stay Vietnamese unless the two words before them were plainly English.
+- Pairs Vietnamese writes together settle both words: `thí điểm`, `bố thí`, `rôm rả`.
+- A plainly English word right after a common lookalike turns it back: `This is`.
+
+What remains are rare syllables that are letter for letter a common English word — `tét`
+(test), `bét` (best), `tã` (tax) — and English words that lose to a commoner syllable in a
+Vietnamese sentence, like `docs`/`dóc`. For those, **press `Esc` once**. phoga swaps the
+word and remembers it: from then on that word is decided your way. The lists live in
+`~/.config/phoga/english.txt` and `vietnamese.txt`, one word (as typed) per line, and you
+can edit them.
+
+The numbers, and how to reproduce them, are in [`crates/phoga-engine/examples`](crates/phoga-engine/examples):
+`eval` types real text through the engine and counts damaged words; `vncheck` types every
+one of ~9,900 Vietnamese syllables in four contexts and lists those that need `Esc`.
+
+**`Esc` swaps the word you just typed**: mid-word it gives back the keystrokes (or, on a
+word detection let through as English, composes it after all); straight after the word it
+swaps it for the other form and learns. `Esc` is only swallowed when there is something to
+swap; otherwise it is an ordinary Escape.
 
 `Ctrl`+`Shift` turns Vietnamese on and off. It fires only when you press and release those
 two by themselves, so it stays out of the way of every `Ctrl`+`Shift`+*key* shortcut you
@@ -166,8 +186,8 @@ icon; it is never a reason not to type. `--no-tray` turns it off.
 method = "telex"            # telex | vni | both
 tone_style = "traditional"  # hòa, thủy  |  "modern" → hoà, thuỷ
 spell_check = false
-auto_restore = false        # true: put English words back at the space
-esc_restores = true         # Esc undoes the word just typed
+auto_restore = false        # true: English detection (see above)
+esc_restores = true         # Esc swaps the word just typed, and learns it
 toggle = "ctrl+shift"
 enabled_at_start = true
 remap_settle_ms = 10

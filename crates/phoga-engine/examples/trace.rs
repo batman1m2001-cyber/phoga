@@ -3,7 +3,10 @@ use phoga_engine::{Config, Engine};
 
 fn main() {
     for word in std::env::args().skip(1) {
-        let mut e = Engine::new(Config::default());
+        let mut e = Engine::new(Config {
+            auto_restore: std::env::var("AR").is_ok(),
+            ..Config::default()
+        });
         let mut screen = String::new();
         let show = |label: String, bs: usize, ins: &str, screen: &mut String| {
             for _ in 0..bs {

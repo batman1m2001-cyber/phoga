@@ -252,6 +252,64 @@ const RIMES: &[&str] = &[
     "y", "yêm", "yên", "yêng", "yêt", "yêu", "ynh", "yt",
 ];
 
+/// Could more typing still turn this into a Vietnamese syllable?
+///
+/// The mid-word cousin of [`is_word`], and deliberately lenient: modifiers and the
+/// tone are ignored, since a late key can still add them (`tieng` + `e` is `tiêng`).
+/// It only answers no when the letters themselves rule it out — an onset Vietnamese
+/// does not have (`st`, `cl`, `pr`), or a rime no syllable starts with (`ưin` in
+/// `windows`, `ass`, `oo` + `k`). Before the first vowel nothing is ruled out: `đc` and
+/// `ntn` are things people type on purpose.
+pub fn could_be(letters: &[Letter]) -> bool {
+    let Some(sp) = split(letters) else {
+        return true;
+    };
+    let base = |l: &Letter| l.base.to_ascii_lowercase();
+    let mut onset: String = letters[..sp.nucleus.start].iter().map(base).collect();
+    let mut rime: String = letters[sp.nucleus.start..].iter().map(base).collect();
+    // `qu` before anything else is typed: the `u` is still on its way to the onset.
+    if onset == "q" && rime.starts_with('u') {
+        onset.push(rime.remove(0));
+        if rime.is_empty() {
+            return true;
+        }
+    }
+    // Teencode onsets — `zậy`, `dzô`, `fải` — are not Vietnamese spelling, but people
+    // type them in Vietnamese on purpose; let them compose and leave the call to the end
+    // of the word.
+    let teen = ["z", "dz", "f", "j", "w"];
+    if !ONSETS.iter().any(|o| strip(o) == onset) && !teen.contains(&onset.as_str()) {
+        return false;
+    }
+    rime == "ak" || RIMES.iter().any(|r| strip(r).starts_with(rime.as_str()))
+}
+
+/// Is this a Vietnamese syllable if diacritics are ignored? `duoc` and `nhieu` are; so
+/// is `test`'s `tet`. `numpy`, `class` and `json` are not.
+pub fn is_word_loose(letters: &[Letter]) -> bool {
+    let Some(sp) = split(letters) else {
+        return false;
+    };
+    let base = |l: &Letter| l.base.to_ascii_lowercase();
+    let onset: String = letters[..sp.nucleus.start].iter().map(base).collect();
+    let rime: String = letters[sp.nucleus.start..].iter().map(base).collect();
+    ONSETS.iter().any(|o| strip(o) == onset) && RIMES.iter().any(|r| strip(r) == rime)
+}
+
+/// A written onset or rime with its modifiers taken off: `ương` → `uong`, `đ` → `d`.
+fn strip(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ă' | 'â' => 'a',
+            'ê' => 'e',
+            'ô' | 'ơ' => 'o',
+            'ư' => 'u',
+            'đ' => 'd',
+            c => c,
+        })
+        .collect()
+}
+
 /// Is this finished word a well-formed Vietnamese syllable?
 ///
 /// Stricter than [`is_possible`]: the onset must be a real onset and the nucleus and coda
@@ -268,10 +326,10 @@ pub fn is_word(letters: &[Letter], tone: Tone) -> bool {
     let bare: Vec<char> = letters.iter().map(|l| l.bare_lower()).collect();
     let onset: String = bare[..sp.nucleus.start].iter().collect();
     let mut rime: String = bare[sp.nucleus.start..].iter().collect();
-    // `k` is written for final `c` in names from the Central Highlands: Đắk Lắk.
-    if rime.ends_with('k') {
-        rime.pop();
-        rime.push('c');
+    // `k` is written for final `c` in names from the Central Highlands — Đắk Lắk, Đắk
+    // Nông — and only there, after `ă`. Anywhere else it is English: `look`, `book`.
+    if rime == "ăk" {
+        rime = "ăc".to_string();
     }
     if !ONSETS.contains(&onset.as_str()) || !RIMES.contains(&rime.as_str()) {
         return false;
@@ -280,4 +338,57 @@ pub fn is_word(letters: &[Letter], tone: Tone) -> bool {
     // that is a Vietnamese word with its mark still missing, not an English one.
     let stop = ["c", "ch", "p", "t"].iter().any(|c| rime.ends_with(c));
     !(stop && matches!(tone, Tone::Grave | Tone::Hook | Tone::Tilde))
+}
+
+/// Read a written syllable back into letters and a tone: `tiếng` → `t i ê n g` + acute.
+///
+/// `None` if a character is not a Vietnamese letter or the word carries two tones.
+pub fn parse(word: &str) -> Option<(Vec<Letter>, Tone)> {
+    const TONES: [Tone; 6] = [
+        Tone::None,
+        Tone::Acute,
+        Tone::Grave,
+        Tone::Hook,
+        Tone::Tilde,
+        Tone::Dot,
+    ];
+    let mut letters = Vec::with_capacity(word.len());
+    let mut tone = Tone::None;
+    'chars: for c in word.chars() {
+        if c == 'đ' || c == 'Đ' {
+            let base = if c == 'Đ' { 'D' } else { 'd' };
+            letters.push(Letter {
+                base,
+                vmod: VMod::None,
+                dstroke: true,
+            });
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            letters.push(Letter::plain(c));
+            continue;
+        }
+        for base in ['a', 'e', 'i', 'o', 'u', 'y', 'A', 'E', 'I', 'O', 'U', 'Y'] {
+            for vmod in [VMod::None, VMod::Breve, VMod::Circumflex, VMod::Horn] {
+                for t in TONES {
+                    if chars::vowel(base, vmod, t) == Some(c) {
+                        if t != Tone::None {
+                            if tone != Tone::None {
+                                return None;
+                            }
+                            tone = t;
+                        }
+                        letters.push(Letter {
+                            base,
+                            vmod,
+                            dstroke: false,
+                        });
+                        continue 'chars;
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    Some((letters, tone))
 }

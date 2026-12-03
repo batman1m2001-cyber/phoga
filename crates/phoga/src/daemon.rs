@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use evdev::{EventSummary, KeyCode};
-use phoga_engine::{Engine, Transform};
+use phoga_engine::{Key, Outcome, Session, Transform};
 use phoga_input::{devices, keyboard, CharResolver, Mods, VirtualKeyboard};
 use phoga_x11::Pool;
 use std::collections::{BTreeSet, HashMap};
@@ -260,7 +260,7 @@ fn sysfs_name(base: &str) -> Option<String> {
 
 pub struct Daemon {
     cfg: Config,
-    engine: Engine,
+    session: Session,
     pool: Pool,
     vkbd: VirtualKeyboard,
     mods: Mods,
@@ -272,10 +272,6 @@ pub struct Daemon {
     held: BTreeSet<KeyCode>,
     /// Key presses phoga swallowed, whose releases must be swallowed too.
     consumed: BTreeSet<KeyCode>,
-    /// The word just finished, if phoga changed it: `(composed, raw, the character that
-    /// ended it)`. Lives for exactly one keystroke, so `Esc` right after the space can
-    /// still give the raw keys back.
-    undo: Option<(String, String, char)>,
     toggle: Watcher,
     /// The panel indicator, absent until it has registered — and for good if no
     /// status-notifier host is running.
@@ -293,13 +289,12 @@ impl Daemon {
         // when it is made, so the bindings are written after our own device is created.
         let mut daemon = Daemon {
             cfg: cfg.clone(),
-            engine: Engine::new(cfg.engine()),
+            session: Session::new(cfg.engine()),
             pool,
             vkbd,
             mods: Mods::default(),
             held: BTreeSet::new(),
             consumed: BTreeSet::new(),
-            undo: None,
             toggle: Watcher::new(hotkey),
             tray: Arc::new(Mutex::new(None)),
         };
@@ -310,7 +305,12 @@ impl Daemon {
             log::warn!("the X server has not picked up the virtual keyboard yet");
         }
         daemon.pool.establish()?;
-        daemon.engine.set_enabled(cfg.enabled_at_start);
+        daemon.session.set_enabled(cfg.enabled_at_start);
+        let words = Config::user_words();
+        log::info!("{} words of your own loaded", words.len());
+        for (w, lang) in words {
+            daemon.session.add_user_word(&w, lang);
+        }
         // Caps Lock may already be on. The test harness is the exception: what it types
         // never reaches the X server, so the server's lock says nothing about it.
         if cfg.only_devices.is_empty() {
@@ -350,7 +350,7 @@ impl Daemon {
         }
         log::info!(
             "phoga is running on {grabbed} keyboard(s); Vietnamese is {}",
-            if self.engine.is_enabled() {
+            if self.session.is_enabled() {
                 "on"
             } else {
                 "off"
@@ -386,7 +386,7 @@ impl Daemon {
         let slot = Arc::clone(&self.tray);
         let indicator = Indicator::new(
             tx,
-            self.engine.is_enabled(),
+            self.session.is_enabled(),
             self.cfg.method,
             self.cfg.tone_style,
             self.cfg.spell_check,
@@ -409,7 +409,7 @@ impl Daemon {
     /// honest when the state changes by hotkey rather than by click.
     fn sync_tray(&self) {
         let (enabled, method, tone_style, spell_check) = (
-            self.engine.is_enabled(),
+            self.session.is_enabled(),
             self.cfg.method,
             self.cfg.tone_style,
             self.cfg.spell_check,
@@ -436,24 +436,24 @@ impl Daemon {
     fn handle_cmd(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::SetEnabled(on) => {
-                self.engine.set_enabled(on);
+                self.session.set_enabled(on);
                 log::info!("Vietnamese {}", if on { "on" } else { "off" });
             }
             Cmd::SetMethod(m) => {
                 self.cfg.method = m;
-                self.engine.set_config(self.cfg.engine());
+                self.session.set_config(self.cfg.engine());
                 log::info!("input method: {m:?}");
                 self.persist();
             }
             Cmd::SetToneStyle(st) => {
                 self.cfg.tone_style = st;
-                self.engine.set_config(self.cfg.engine());
+                self.session.set_config(self.cfg.engine());
                 log::info!("tone style: {st:?}");
                 self.persist();
             }
             Cmd::SetSpellCheck(on) => {
                 self.cfg.spell_check = on;
-                self.engine.set_config(self.cfg.engine());
+                self.session.set_config(self.cfg.engine());
                 log::info!("spell check: {on}");
                 self.persist();
             }
@@ -478,7 +478,9 @@ impl Daemon {
     fn pump(&mut self, rx: Receiver<Ev>) -> Result<()> {
         for ev in rx {
             match ev {
-                Ev::Click => self.engine.reset(),
+                Ev::Click => {
+                    self.session.on_key(Key::Away);
+                }
                 Ev::Cmd(cmd) => {
                     if self.handle_cmd(cmd) {
                         // Hand the keycodes back before the grabs are dropped, so the
@@ -492,7 +494,7 @@ impl Daemon {
                         // A failed edit must not take the daemon down: the keyboard is
                         // grabbed, so exiting here would strand the user mid-sentence.
                         log::error!("handling {code:?}: {e:#}");
-                        self.engine.reset();
+                        self.session.on_key(Key::Away);
                     }
                 }
             }
@@ -532,96 +534,74 @@ impl Daemon {
             return self.vkbd.raw(code, value);
         }
 
-        // The undo offer is good for one keystroke only: any other key means the user has
-        // moved on, and the text before the cursor is no longer what we remember.
-        let undo = self.undo.take();
-
         // Auto-repeat. Holding a key means the user wants that literal key over and over,
         // not a diacritic: held `a` is `aaaa`, not `â`. Dropping the buffer also makes a
         // held backspace delete Vietnamese characters one at a time, which is right,
         // because every character phoga emits is a single code point.
-        if value == 2 {
-            self.engine.reset();
+        if value == 2 || self.mods.is_chord() {
+            self.session.on_key(Key::Away);
             return self.vkbd.raw(code, value);
         }
 
-        if self.mods.is_chord() {
-            self.engine.reset();
-            return self.vkbd.raw(code, value);
-        }
-
-        if code == KeyCode::KEY_BACKSPACE {
-            return match self.engine.backspace() {
-                Some(t) => {
-                    self.consumed.insert(code);
-                    self.apply(&t)
-                }
-                None => self.vkbd.raw(code, value),
-            };
-        }
-
-        if code == KeyCode::KEY_ESC && self.cfg.esc_restores {
-            // Undo: give back exactly what was typed. Mid-word that is the engine's own
-            // buffer; straight after a word break it is the word we just let go of.
-            let edit = self.engine.restore().or_else(|| {
-                undo.map(|(composed, raw, ended_by)| Transform {
-                    backspaces: composed.chars().count() + 1,
-                    insert: format!("{raw}{ended_by}"),
-                })
-            });
-            if let Some(t) = edit {
-                self.consumed.insert(code);
-                return self.apply(&t);
-            }
-            // Nothing to undo: Esc is just Esc.
-        }
-
-        if keyboard::breaks_word(code) {
+        // Everything else is decided by the session, the same one the macOS front end
+        // uses; this only translates keycodes into keys and carries out the outcome.
+        let key = if code == KeyCode::KEY_BACKSPACE {
+            Key::Backspace
+        } else if code == KeyCode::KEY_ESC && self.cfg.esc_restores {
+            Key::Undo
+        } else if keyboard::breaks_word(code) {
             // Space, Enter and Tab finish a word in place, so a mangled English word can
             // still be put right before they land. The rest move the cursor away, and
             // editing behind it would be editing blind.
             match code {
-                KeyCode::KEY_SPACE => self.end_word(Some(' '))?,
-                KeyCode::KEY_ENTER | KeyCode::KEY_KPENTER | KeyCode::KEY_TAB => {
-                    self.end_word(None)?
-                }
-                _ => self.engine.reset(),
+                KeyCode::KEY_SPACE => Key::Char(' '),
+                KeyCode::KEY_ENTER | KeyCode::KEY_KPENTER | KeyCode::KEY_TAB => Key::Finish,
+                _ => Key::Away,
             }
-            return self.vkbd.raw(code, value);
-        }
-
-        let Some(ch) = self.typed_char(code) else {
-            self.engine.reset();
-            return self.vkbd.raw(code, value);
+        } else {
+            self.typed_char(code).map_or(Key::Away, Key::Char)
         };
 
-        if !self.engine.composes(ch) {
-            // Punctuation, or a digit under Telex: a word break that still has to be typed.
-            self.end_word(Some(ch))?;
-            return self.vkbd.raw(code, value);
+        // Was a word in progress? Then this key is part of composing, even if the
+        // session would let it through.
+        let composing = self.session.is_enabled()
+            && match key {
+                Key::Char(c) => self.cfg.method.composes(c),
+                Key::Backspace => !self.session.text().is_empty(),
+                _ => false,
+            };
+        let mut outcome = self.session.on_key(key);
+        // Never let the physical key of a composing keystroke through, even when it types
+        // exactly what the engine wants: typing fast, the next key comes down before this
+        // one is released, and if that next key's edit retypes this letter, the server
+        // sees a press of a key that is still down and drops it — `sống` comes out
+        // `sốn`. Retyping it ourselves keeps every press paired with its release.
+        if composing && outcome == Outcome::Pass {
+            outcome = Outcome::Replace(match key {
+                Key::Char(c) => Transform::literal(c),
+                _ => Transform {
+                    backspaces: 1,
+                    insert: String::new(),
+                },
+            });
         }
-
-        let t = self.engine.key(ch);
-        self.consumed.insert(code);
-        self.apply(&t)
-    }
-
-    /// Finish the word in progress because `ended_by` is about to be typed after it.
-    ///
-    /// If the engine judges the word not to be Vietnamese, the raw keystrokes are put
-    /// back first. Otherwise, if the word was changed, it is remembered for one keystroke
-    /// so `Esc` can still undo it — but only when we know which character follows it,
-    /// since undoing means retyping that character too.
-    fn end_word(&mut self, ended_by: Option<char>) -> Result<()> {
-        let end = self.engine.end_word();
-        if let Some(fix) = end.fix {
-            self.apply(&fix)?;
+        for (word, lang) in self.session.take_learned() {
+            log::info!("learned: {word:?} is {lang:?}");
+            if let Err(e) = Config::save_user_word(&word, lang) {
+                log::error!("could not save {word:?}: {e:#}");
+            }
         }
-        self.undo = match (end.kept, ended_by) {
-            (Some((composed, raw)), Some(ch)) => Some((composed, raw, ch)),
-            _ => None,
-        };
-        Ok(())
+        match outcome {
+            Outcome::Pass => self.vkbd.raw(code, value),
+            Outcome::Replace(t) => {
+                self.consumed.insert(code);
+                self.apply(&t)
+            }
+            Outcome::Before(t) => {
+                self.apply(&t)?;
+                self.vkbd.raw(code, value)
+            }
+        }
     }
 
     /// The character this keycode produces right now, Caps Lock included.
@@ -666,8 +646,8 @@ impl Daemon {
     }
 
     fn flip(&mut self) {
-        let on = !self.engine.is_enabled();
-        self.engine.set_enabled(on);
+        let on = !self.session.is_enabled();
+        self.session.set_enabled(on);
         log::info!("Vietnamese {}", if on { "on" } else { "off" });
         self.sync_tray();
     }

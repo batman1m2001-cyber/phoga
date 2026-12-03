@@ -28,12 +28,13 @@
 //! [`chars::all_non_ascii`] is the closed set of 134 such characters, and a test pins it.
 
 pub mod chars;
+pub mod lexicon;
 pub mod method;
 pub mod session;
 pub mod syllable;
 
 pub use method::{Action, Method, Target};
-pub use session::{Key, Outcome, Session};
+pub use session::{Key, Lang, Outcome, Session, Tuning};
 pub use syllable::Letter;
 
 /// The six Vietnamese tones. The discriminants index the rows in [`chars`].
@@ -97,13 +98,13 @@ pub struct Config {
     /// on trades predictability for a little less friction; the toggle hotkey is the
     /// reliable way to type English.
     pub spell_check: bool,
-    /// When a word ends and what was composed is not a well-formed Vietnamese syllable,
-    /// put back exactly what was typed. `windows` comes out as `windows`, not `ưindớ`.
+    /// English detection: give English words back as they were typed. Each finished
+    /// word is judged on its shape, on how common it is in each language
+    /// ([`lexicon`]) and on the words around it; see [`Session`] for the rules. Built so
+    /// that everyday Vietnamese always types, and anything else can be swapped with Esc,
+    /// which is remembered.
     ///
-    /// Off by default: it catches `windows` but not `this` or `test`, which are
-    /// well-formed syllables once composed, and a correction that comes only some of the
-    /// time is harder to type with than none. It only ever fires on words the engine
-    /// changed, and never on a word with no vowel, so `đc` and `đt` are left alone.
+    /// Off by default.
     pub auto_restore: bool,
 }
 
@@ -116,6 +117,35 @@ pub struct WordEnd {
     /// `(composed, raw)` for a word the engine changed and kept. The caller can hold on
     /// to it to offer an undo after the fact.
     pub kept: Option<(String, String)>,
+}
+
+/// A finished word, as the engine saw it: what was typed and what it became.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WordInfo {
+    /// The keystrokes exactly as typed.
+    pub raw: String,
+    /// What the engine put on screen.
+    pub shown: String,
+    /// Has at least one vowel. Words without one (`đc`, `đt`) are never second-guessed.
+    pub has_vowel: bool,
+    /// What is on screen is a well-formed Vietnamese syllable.
+    pub well_formed: bool,
+    /// The typist reshaped a letter on purpose — `aa`, `dd`, `ow` — which nobody does
+    /// by accident in English. A lone `w` turned `ư` does not count.
+    pub marked: bool,
+    /// Esc forced this word to be composed: it is Vietnamese, whatever it looks like.
+    pub forced: bool,
+    /// The letters fit Vietnamese spelling if diacritics are ignored — `duoc`, `nhieu`,
+    /// typed without marks. A word that fails even this (`numpy`) is foreign.
+    pub loose_shape: bool,
+    /// A diacritic key was pressed twice to type it as a letter (`tesst` → `test`).
+    pub escaped: bool,
+}
+
+impl WordInfo {
+    pub fn changed(&self) -> bool {
+        self.raw != self.shown
+    }
 }
 
 /// The edit that turns the text currently on screen into the text that should be there.
@@ -159,6 +189,11 @@ pub struct Engine {
     /// The `ư` that a lone Telex `w` turned into: its index, and the key as typed, so a
     /// second `w` can turn it back into the letter.
     w_letter: Option<(usize, char)>,
+    /// The word cannot be Vietnamese, so the keys go through as typed until it ends.
+    /// Only with [`Config::auto_restore`].
+    locked: bool,
+    /// Esc on a locked word: compose it after all, and do not lock it again.
+    forced: bool,
     enabled: bool,
 }
 
@@ -173,6 +208,8 @@ impl Engine {
             no_tone: false,
             no_mod: false,
             w_letter: None,
+            locked: false,
+            forced: false,
             enabled: true,
         }
     }
@@ -214,6 +251,91 @@ impl Engine {
         self.no_tone = false;
         self.no_mod = false;
         self.w_letter = None;
+        self.locked = false;
+        self.forced = false;
+    }
+
+    /// The keystrokes of the word in progress, exactly as typed.
+    pub fn keys(&self) -> &str {
+        &self.raw
+    }
+
+    /// Take up a finished word again, as when Backspace deletes the space after it:
+    /// replay its keys so the next key edits it. `shown` is what is on screen for it;
+    /// false, with nothing in progress, when no replay puts exactly that there.
+    pub fn resume(&mut self, keys: &str, shown: &str) -> bool {
+        // Replaying is quadratic in the word; nobody edits the tone of a 40-letter word.
+        if keys.chars().count() > 24 {
+            self.reset();
+            return false;
+        }
+        for forced in [false, true] {
+            self.reset();
+            self.forced = forced;
+            for c in keys.chars() {
+                self.key(c);
+            }
+            if self.shown == shown {
+                return true;
+            }
+        }
+        self.reset();
+        if keys == shown && !keys.is_empty() {
+            // Given back as typed: carry on as typed.
+            self.raw = keys.to_string();
+            self.shown = keys.to_string();
+            self.letters = keys.chars().map(Letter::plain).collect();
+            self.locked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Has the word been given up on as not Vietnamese?
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// No word in progress.
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty() && self.letters.is_empty()
+    }
+
+    /// The word in progress, for judging it before it ends.
+    pub fn word(&self) -> WordInfo {
+        let has_vowel = self.letters.iter().any(|l| l.is_vowel());
+        WordInfo {
+            // A key pressed twice to get the letter (`tesst` → `test`) already chose
+            // what is on screen: there is nothing to put back.
+            raw: self.raw.clone(),
+            escaped: self.escaped(),
+            shown: self.shown.clone(),
+            has_vowel,
+            well_formed: has_vowel && syllable::is_word(&self.letters, self.tone),
+            marked: self.marked(),
+            forced: self.forced,
+            loose_shape: has_vowel && syllable::is_word_loose(&self.letters),
+        }
+    }
+
+    /// A diacritic key was pressed twice to type it as a letter.
+    fn escaped(&self) -> bool {
+        self.no_tone || self.no_mod
+    }
+
+    /// See [`WordInfo::marked`].
+    fn marked(&self) -> bool {
+        self.letters.iter().enumerate().any(|(i, l)| {
+            l.dstroke || (l.vmod != VMod::None && self.w_letter.map(|w| w.0) != Some(i))
+        })
+    }
+
+    /// End the word, putting the raw keystrokes back if `restore`. Returns the edit that
+    /// does it, if any. The caller has already decided; see [`Session`] for how.
+    pub fn end_word_as(&mut self, restore: bool) -> Option<Transform> {
+        let fix = (restore && self.changed()).then(|| self.undo_edit());
+        self.reset();
+        fix
     }
 
     /// Has the engine turned this word into something other than what was typed?
@@ -240,6 +362,21 @@ impl Engine {
     /// Returns `None` when there is nothing to undo, so the caller can let the key do
     /// whatever it normally does.
     pub fn restore(&mut self) -> Option<Transform> {
+        if self.locked {
+            // The keys went through as typed because the word looked foreign. Undo
+            // means the opposite here: compose them after all.
+            let raw = std::mem::take(&mut self.raw);
+            let shown = std::mem::take(&mut self.shown);
+            self.reset();
+            self.forced = true;
+            for c in raw.chars() {
+                self.key(c);
+            }
+            let next = std::mem::replace(&mut self.shown, shown);
+            let edit = self.diff_to(&next);
+            self.shown = next;
+            return (!edit.is_noop()).then_some(edit);
+        }
         if !self.changed() {
             return None;
         }
@@ -283,7 +420,12 @@ impl Engine {
             return Transform::literal(c);
         }
         self.raw.push(c);
+        if self.locked {
+            self.letters.push(Letter::plain(c));
+            return self.flush();
+        }
         let snapshot = (self.letters.clone(), self.tone);
+        let was_escaped = self.escaped();
         let consumed = match self.cfg.method.action(c) {
             Some(Action::Tone(_) | Action::ClearTone) if self.no_tone => false,
             Some(Action::Mod(..) | Action::DStroke(_) | Action::Horn4W) if self.no_mod => false,
@@ -299,9 +441,37 @@ impl Engine {
             && !syllable::is_possible(&self.letters, self.tone, self.cfg.tone_style)
         {
             // The diacritic made the word impossible. Take the keystroke at face value.
-            let (letters, tone) = snapshot;
+            let (letters, tone) = snapshot.clone();
             self.letters = letters;
             self.tone = tone;
+            self.letters.push(Letter::plain(c));
+        }
+        if self.cfg.auto_restore
+            && !self.forced
+            && !self.escaped()
+            && !self.marked()
+            && !syllable::could_be(&self.letters)
+        {
+            // Not Vietnamese whatever comes next: put back what was typed and stop
+            // composing, so `windows` never shows a `ư` on the way. Not when a letter
+            // was reshaped on purpose: `khôngg` is a slip, and the end of the word
+            // decides it.
+            self.locked = true;
+            self.tone = Tone::None;
+            self.w_letter = None;
+            self.letters = self.raw.chars().map(Letter::plain).collect();
+        } else if self.cfg.auto_restore
+            && !self.forced
+            && was_escaped
+            && !syllable::could_be(&self.letters)
+        {
+            // The same after a key pressed twice (`passsword`), except that the screen,
+            // not the raw keys, is what the person chose: keep it and add this key as typed.
+            let (letters, tone) = snapshot.clone();
+            self.locked = true;
+            self.letters = letters;
+            self.tone = tone;
+            self.w_letter = None;
             self.letters.push(Letter::plain(c));
         }
         self.flush()
@@ -368,9 +538,25 @@ impl Engine {
         }
     }
 
+    /// The edit from what is on screen to `next`.
+    fn diff_to(&self, next: &str) -> Transform {
+        let common = self
+            .shown
+            .chars()
+            .zip(next.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        Transform {
+            backspaces: self.shown.chars().count() - common,
+            insert: next.chars().skip(common).collect(),
+        }
+    }
+
     /// Re-render and diff against what is on screen.
     fn flush(&mut self) -> Transform {
-        self.settle_uo();
+        if !self.locked {
+            self.settle_uo();
+        }
         let next = syllable::render(&self.letters, self.tone, self.cfg.tone_style);
         let common = self
             .shown

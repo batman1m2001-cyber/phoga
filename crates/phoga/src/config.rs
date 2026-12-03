@@ -1,7 +1,7 @@
 //! On-disk configuration.
 
 use anyhow::{Context, Result};
-use phoga_engine::{Config as EngineConfig, Method, ToneStyle};
+use phoga_engine::{Config as EngineConfig, Lang, Method, ToneStyle};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -77,6 +77,69 @@ impl Config {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("phoga").join("config.toml")
+    }
+
+    /// The user's own word list for one language: words, typed as keystrokes, that are
+    /// always that language. One per line; `#` starts a comment. phoga appends to them
+    /// when Esc corrects a word, and they can be edited by hand.
+    pub fn words_path(lang: Lang) -> PathBuf {
+        let name = match lang {
+            Lang::En => "english.txt",
+            Lang::Vi => "vietnamese.txt",
+        };
+        Self::path().with_file_name(name)
+    }
+
+    /// Read both word lists. Missing files are empty lists.
+    pub fn user_words() -> Vec<(String, Lang)> {
+        let mut out = Vec::new();
+        for lang in [Lang::En, Lang::Vi] {
+            let Ok(text) = std::fs::read_to_string(Self::words_path(lang)) else {
+                continue;
+            };
+            for line in text.lines() {
+                let w = line.split('#').next().unwrap_or("").trim();
+                if !w.is_empty() {
+                    out.push((w.to_lowercase(), lang));
+                }
+            }
+        }
+        out
+    }
+
+    /// Record that `word` is `lang`: add it to that list and take it off the other.
+    pub fn save_user_word(word: &str, lang: Lang) -> Result<()> {
+        let other = match lang {
+            Lang::En => Lang::Vi,
+            Lang::Vi => Lang::En,
+        };
+        let other_path = Self::words_path(other);
+        if let Ok(text) = std::fs::read_to_string(&other_path) {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|l| l.split('#').next().unwrap_or("").trim().to_lowercase() != word)
+                .collect();
+            if kept.len() != text.lines().count() {
+                std::fs::write(&other_path, kept.join("\n") + "\n")
+                    .with_context(|| format!("writing {}", other_path.display()))?;
+            }
+        }
+        let path = Self::words_path(lang);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.lines().any(|l| l.trim().to_lowercase() == word) {
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        use std::io::Write;
+        writeln!(f, "{word}")?;
+        Ok(())
     }
 
     /// Load the config, falling back to defaults when the file is absent.
