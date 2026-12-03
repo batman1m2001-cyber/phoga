@@ -1,0 +1,13 @@
+[package]
+name = "phoga-badge"
+description = "The phở gà indicator badge, drawn the same on Linux and macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+include = ["src/**", "font/**", "Cargo.toml"]
+
+[dependencies]
+ab_glyph = "0.2"

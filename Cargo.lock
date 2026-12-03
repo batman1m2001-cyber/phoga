@@ -1487,15 +1487,15 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "phoga"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "clap",
  "env_logger",
  "evdev",
  "ksni",
  "log",
+ "phoga-badge",
  "phoga-engine",
  "phoga-input",
  "phoga-x11",
@@ -1505,15 +1505,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "phoga-badge"
+version = "0.4.1"
+dependencies = [
+ "ab_glyph",
+]
+
+[[package]]
 name = "phoga-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "phoga-input"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "evdev",
@@ -1522,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "phoga-macos"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "core-foundation",
  "core-graphics",
@@ -1530,13 +1537,14 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "phoga-badge",
  "phoga-engine",
  "tray-icon",
 ]
 
 [[package]]
 name = "phoga-x11"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "evdev",

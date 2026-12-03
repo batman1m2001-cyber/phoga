@@ -90,7 +90,7 @@ impl Ui {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_title("V")
+            .with_icon(badge(enabled))
             .build()
             .map_err(|e| format!("adding the menu bar item: {e}"))?;
 
@@ -112,7 +112,7 @@ impl Ui {
     /// menu itself made: a check item flips its own mark when clicked, and the mark has
     /// to follow the setting, not the click.
     pub fn refresh(&self, enabled: bool, s: &Settings) {
-        self.tray.set_title(Some(if enabled { "V" } else { "E" }));
+        let _ = self.tray.set_icon(Some(badge(enabled)));
         let _ = self.tray.set_tooltip(Some(if enabled {
             "phoga — tiếng Việt đang BẬT"
         } else {
@@ -148,4 +148,13 @@ impl Ui {
         ));
         self.spell.set_checked(s.spell_check);
     }
+}
+
+/// The same badge as the Linux panel shows: white `VI` on light green when Vietnamese is
+/// on, white `EN` on blue when off. The menu bar draws it 18 points tall; 36 pixels is
+/// one pixel per pixel on a Retina screen.
+fn badge(on: bool) -> tray_icon::Icon {
+    const SIZE: usize = 36;
+    tray_icon::Icon::from_rgba(phoga_badge::rgba(on, SIZE), SIZE as u32, SIZE as u32)
+        .expect("a badge has exactly SIZE×SIZE pixels")
 }

@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 phoga-engine = { workspace = true }
+phoga-badge = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.24"

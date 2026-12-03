@@ -45,7 +45,8 @@ sets it to start at login. No sudo, no Homebrew, no input source to add. It open
 **System Settings → Privacy & Security → Accessibility** for you; switch phoga on there
 and it starts typing Vietnamese.
 
-A `V` sits in the menu bar, `E` when Vietnamese is off. Its menu is the same as the Linux
+A badge sits in the menu bar — white **VI** on light green when Vietnamese is on, white
+**EN** on blue when it is off, the same badge as on Linux. Its menu is the same as the Linux
 indicator's — on and off, Telex or VNI, where the tone mark goes, spell check — and the
 settings are kept in the same `~/.config/phoga/config.toml`. `Control`+`Shift` toggles,
 `Esc` undoes a word.
@@ -165,8 +166,8 @@ already have.
 
 ## The indicator
 
-phoga puts a letter in the panel: **V** when Vietnamese is on, a dimmed **E** when it is
-off. Left-click toggles; right-click opens the menu for the input method, the tone style,
+phoga puts a badge in the panel: white **VI** on light green when Vietnamese is on, white
+**EN** on blue when it is off — the same badge the macOS menu bar shows. Left-click toggles; right-click opens the menu for the input method, the tone style,
 the spell check and the config file.
 
 Without it the toggle hotkey is two modifier keys that leave no trace, and the only way to
@@ -228,6 +229,8 @@ Five crates, and the interesting parts are in their module documentation:
   design safe.
 - **`phoga-input`** — grabbing keyboards, the virtual keyboard, the US layout both ways.
 - **`phoga-x11`** — the part that needs explaining; see below.
+- **`phoga-badge`** — the VI/EN badge, drawn the same for the Linux panel and the macOS
+  menu bar, in Ubuntu Bold bundled under the Ubuntu Font Licence.
 - **`phoga`** — the Linux daemon: config, the event loop, the indicator, `doctor`.
 - **`phoga-macos`** — the macOS front end: a Quartz event tap around
   `phoga_engine::Session`, which holds every decision about what a key should do and is
