@@ -235,7 +235,7 @@ pub fn same(a: &str, b: &str) -> bool {
         let d: Vec<Dec> = w.chars().filter_map(decompose).collect();
         let bare: String = d
             .iter()
-            .map(|d| chars::vowel(d.base, d.vmod, Tone::None).map_or(d.base, |c| c))
+            .map(|d| chars::vowel(d.base, d.vmod, Tone::None).unwrap_or(d.base))
             .collect();
         let mut tones: Vec<u8> = d.iter().map(|d| d.tone as u8).filter(|&t| t != 0).collect();
         tones.sort();
