@@ -45,7 +45,11 @@ fn prepare(line: &str, style: &str, nword: &mut usize) -> Option<Line> {
             _ => false,
         };
         *nword += 1;
-        let t = if is_vn(word) { telex(word, after)? } else { word.clone() };
+        let t = if is_vn(word) {
+            telex(word, after)?
+        } else {
+            word.clone()
+        };
         keys.extend(t.chars().map(Key::Char));
         words.push(std::mem::take(word));
         typed.push(t);
@@ -125,12 +129,22 @@ struct Tally {
 
 fn main() {
     let style = std::env::args().nth(1).unwrap_or_else(|| "mix".into());
-    let lines: Vec<String> = std::io::stdin().lock().lines().map_while(Result::ok).collect();
+    let lines: Vec<String> = std::io::stdin()
+        .lock()
+        .lines()
+        .map_while(Result::ok)
+        .collect();
     let n = lines.len();
     let names = ["plain", "shape", "phoga-", "phoga"];
     let mut t: Vec<Tally> = (0..4).map(|_| Tally::default()).collect();
-    let mut ph = Session::new(Config { auto_restore: true, ..Config::default() });
-    let mut ph0 = Session::new(Config { auto_restore: true, ..Config::default() });
+    let mut ph = Session::new(Config {
+        auto_restore: true,
+        ..Config::default()
+    });
+    let mut ph0 = Session::new(Config {
+        auto_restore: true,
+        ..Config::default()
+    });
     let mut nword = 0;
     let mut skipped = 0;
 
@@ -155,7 +169,7 @@ fn main() {
         let nkeys = l.keys.len();
         let wc = counts.iter().filter(|&&c| c).count();
 
-        let mut charge = |t: &mut Tally, i: usize, shown: &str, esc: bool| {
+        let charge = |t: &mut Tally, i: usize, shown: &str, esc: bool| {
             let w = &l.words[i];
             t.fixes += 1;
             t.half[half].1 += 1;
@@ -170,7 +184,9 @@ fn main() {
             } else {
                 t.en_fix += 1
             }
-            *t.bad.entry(format!("{}→{}", w.to_lowercase(), shown.to_lowercase())).or_default() += 1;
+            *t.bad
+                .entry(format!("{}→{}", w.to_lowercase(), shown.to_lowercase()))
+                .or_default() += 1;
         };
 
         // plain and shape: what comes out is what the person has to fix.
@@ -186,7 +202,10 @@ fn main() {
                 let mut shown = plain[i].clone();
                 if shape
                     && shown != l.typed[i]
-                    && shown.chars().any(|c| "aeiouyAEIOUY".contains(c) || decompose(c).is_some_and(|d| "aeiouyAEIOUY".contains(d.base)))
+                    && shown.chars().any(|c| {
+                        "aeiouyAEIOUY".contains(c)
+                            || decompose(c).is_some_and(|d| "aeiouyAEIOUY".contains(d.base))
+                    })
                     && !syllable::parse(&shown).is_some_and(|(l, t)| syllable::is_word(&l, t))
                 {
                     shown = l.typed[i].clone();
@@ -216,7 +235,9 @@ fn main() {
                     continue;
                 }
                 // Is there a word right before this break that was just finished?
-                let just = l.keys[..ki].last().is_some_and(|k| matches!(k, Key::Char(c) if c.is_alphabetic()));
+                let just = l.keys[..ki]
+                    .last()
+                    .is_some_and(|k| matches!(k, Key::Char(c) if c.is_alphabetic()));
                 let mut r = runs(&out);
                 if r.len() != l.words.len().min(r.len()) {
                     break;
@@ -268,11 +289,18 @@ fn main() {
             tl.esc
         );
     }
-    let top: usize = std::env::var("TOP").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
+    let top: usize = std::env::var("TOP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(15);
     for (name, tl) in names.iter().zip(&t) {
         let mut v: Vec<_> = tl.bad.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        let s: Vec<String> = v.iter().take(top).map(|(k, n)| format!("{k}×{n}")).collect();
+        let s: Vec<String> = v
+            .iter()
+            .take(top)
+            .map(|(k, n)| format!("{k}×{n}"))
+            .collect();
         println!("{name}: {}", s.join("  "));
     }
     let _ = Transform::literal;

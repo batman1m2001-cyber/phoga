@@ -650,7 +650,11 @@ impl Session {
         self.last = ended_by.map(|c| Done {
             other: locked_vi.or(w.changed().then_some(other)),
             shown: now,
-            lang: if verdict.restore || locked { Lang::En } else { Lang::Vi },
+            lang: if verdict.restore || locked {
+                Lang::En
+            } else {
+                Lang::Vi
+            },
             ambiguous: verdict.ambiguous,
             english_if_followed: verdict.english_if_followed,
             raw: w.raw.to_lowercase(),
